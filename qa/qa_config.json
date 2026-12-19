@@ -1,0 +1,14 @@
+{
+  "server_url": "http://127.0.0.1:18472",
+  "camera_rtsp_url": "webcam://0",
+  "test_plate_image": "qa/assets/sample_plate.jpg",
+  "test_logo_images": [
+    "qa/assets/logo_1.jpg",
+    "qa/assets/logo_2.jpg",
+    "qa/assets/logo_3.jpg",
+    "qa/assets/logo_4.jpg",
+    "qa/assets/logo_5.jpg"
+  ],
+  "expected_plate_text": "MH12AB1234",
+  "barrier_mode": "MOCK"
+}

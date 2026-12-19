@@ -1,0 +1,284 @@
+"""Secure, internet-proof optional Cloudflare Tunnel (cloudflared) subprocess manager."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+from collections import deque
+from pathlib import Path
+from typing import Any, Optional
+
+from app.config import BASE_DIR, DATA_DIR, ensure_directories, settings
+from app.database import SessionLocal
+from app.models import SystemSetting, User
+from app.services.trace_logger import trace_logger
+
+
+TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_\-=.]{20,2048}$")
+HOSTNAME_PATTERN = re.compile(
+    r"^(https?://)?[A-Za-z0-9.-]+\.[A-Za-z]{2,}(:\d{1,5})?(/.*)?$"
+)
+
+
+def _mask_token(token: str) -> str:
+    if not token:
+        return ""
+    if len(token) <= 12:
+        return "****"
+    return f"{token[:6]}...{token[-4:]}"
+
+
+class TunnelManager:
+    """Manages an optional outbound Cloudflare Tunnel pointing strictly to 127.0.0.1:<port>."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._reader_thread: Optional[threading.Thread] = None
+        self._recent_logs: deque[str] = deque(maxlen=40)
+        self._last_error: Optional[str] = None
+
+    @property
+    def token_file(self) -> Path:
+        return DATA_DIR / ".cloudflared_token"
+
+    def find_cloudflared_binary(self) -> Optional[str]:
+        candidates = [
+            os.getenv("ANPR_CLOUDFLARED_BIN", "").strip(),
+            shutil.which("cloudflared") or "",
+            str(DATA_DIR / "bin" / "cloudflared.exe"),
+            str(BASE_DIR.parent / "deploy" / "cloudflared.exe"),
+            r"C:\Program Files\cloudflared\cloudflared.exe",
+            r"C:\Program Files (x86)\cloudflared\cloudflared.exe",
+            "/usr/local/bin/cloudflared",
+            "/usr/bin/cloudflared",
+        ]
+        for c in candidates:
+            if c and Path(c).is_file():
+                return str(Path(c).resolve())
+        return None
+
+    def _read_token(self) -> str:
+        env_tok = os.getenv("CLOUDFLARE_TUNNEL_TOKEN", "").strip()
+        if env_tok:
+            return env_tok
+        if self.token_file.is_file():
+            return self.token_file.read_text(encoding="utf-8").strip()
+        return ""
+
+    def save_token(self, token: str) -> None:
+        cleaned = (token or "").strip()
+        if not cleaned:
+            if self.token_file.exists():
+                self.token_file.unlink()
+            return
+        if not TOKEN_PATTERN.match(cleaned):
+            raise ValueError(
+                "Invalid Cloudflare tunnel token format (expected 20+ token characters without spaces)."
+            )
+        ensure_directories()
+        self.token_file.write_text(cleaned, encoding="utf-8")
+        try:
+            os.chmod(self.token_file, 0o600)
+        except OSError:
+            pass
+
+    def _get_db_state(self) -> tuple[bool, str, bool]:
+        """Return (enabled, public_hostname, setup_completed)."""
+        enabled = False
+        hostname = ""
+        setup_completed = False
+        with SessionLocal() as db:
+            setup_completed = db.query(User).count() > 0
+            rows = (
+                db.query(SystemSetting)
+                .filter(
+                    SystemSetting.key.in_(
+                        ["cloudflare_enabled", "cloudflare_public_hostname"]
+                    )
+                )
+                .all()
+            )
+            for row in rows:
+                try:
+                    val = json.loads(row.value)
+                except Exception:
+                    val = row.value
+                if row.key == "cloudflare_enabled":
+                    enabled = bool(val)
+                elif row.key == "cloudflare_public_hostname":
+                    hostname = str(val or "").strip()
+        return enabled, hostname, setup_completed
+
+    def save_config(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        public_hostname: Optional[str] = None,
+        tunnel_token: Optional[str] = None,
+        clear_token: bool = False,
+    ) -> dict[str, Any]:
+        if clear_token:
+            self.stop()
+            self.save_token("")
+        elif tunnel_token is not None and tunnel_token.strip():
+            self.save_token(tunnel_token.strip())
+
+        if public_hostname is not None:
+            cleaned_host = public_hostname.strip()
+            if cleaned_host and not HOSTNAME_PATTERN.match(cleaned_host):
+                raise ValueError(
+                    "Invalid hostname/URL. Example: https://gate.yourdomain.com"
+                )
+            if cleaned_host and not cleaned_host.startswith(("http://", "https://")):
+                cleaned_host = f"https://{cleaned_host}"
+            self._upsert_setting("cloudflare_public_hostname", cleaned_host)
+
+        if enabled is not None:
+            self._upsert_setting("cloudflare_enabled", bool(enabled))
+            if enabled:
+                self.start()
+            else:
+                self.stop()
+
+        return self.get_status()
+
+    @staticmethod
+    def _upsert_setting(key: str, value: Any) -> None:
+        serialized = json.dumps(value)
+        with SessionLocal() as db:
+            row = db.query(SystemSetting).filter(SystemSetting.key == key).first()
+            if row:
+                row.value = serialized
+            else:
+                db.add(SystemSetting(key=key, value=serialized))
+            db.commit()
+
+    def start_if_enabled(self) -> None:
+        enabled, _, setup_completed = self._get_db_state()
+        if enabled and setup_completed and self._read_token() and self.find_cloudflared_binary():
+            try:
+                self.start()
+            except Exception as exc:
+                trace_logger.log(
+                    "TUNNEL",
+                    f"Auto-start skipped/failed (edge offline mode unaffected): {exc}",
+                    level="WARN",
+                )
+
+    def start(self) -> dict[str, Any]:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self._build_status_locked()
+
+            enabled, hostname, setup_completed = self._get_db_state()
+            if not setup_completed:
+                raise RuntimeError(
+                    "Security block: Create the Admin account in First-Time Setup before enabling public Cloudflare Tunnel."
+                )
+
+            binary = self.find_cloudflared_binary()
+            if not binary:
+                self._last_error = (
+                    "cloudflared binary not found on PATH or C:\\Program Files\\cloudflared\\cloudflared.exe"
+                )
+                trace_logger.log("TUNNEL", self._last_error, level="WARN")
+                raise RuntimeError(self._last_error)
+
+            token = self._read_token()
+            if not token:
+                self._last_error = "Cloudflare tunnel token is not configured."
+                raise RuntimeError(self._last_error)
+
+            local_target = f"http://127.0.0.1:{settings.PORT}"
+            # Pass TUNNEL_TOKEN via environment variable (never CLI flags) so it stays hidden from process listings.
+            env = os.environ.copy()
+            env["TUNNEL_TOKEN"] = token
+
+            creationflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW on Windows
+            self._recent_logs.clear()
+            self._last_error = None
+            self._proc = subprocess.Popen(
+                [binary, "tunnel", "--no-autoupdate", "--url", local_target, "run"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creationflags,
+            )
+            self._reader_thread = threading.Thread(
+                target=self._pump_output,
+                args=(self._proc, token),
+                name="cloudflared-log-reader",
+                daemon=True,
+            )
+            self._reader_thread.start()
+            trace_logger.log(
+                "TUNNEL",
+                f"Started cloudflared tunnel -> local_target={local_target} "
+                f"hostname={hostname or 'dashboard-managed'} pid={self._proc.pid}",
+            )
+            return self._build_status_locked()
+
+    def _pump_output(self, proc: subprocess.Popen[str], secret_token: str) -> None:
+        if proc.stdout is None:
+            return
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if secret_token and secret_token in line:
+                line = line.replace(secret_token, "***REDACTED***")
+            with self._lock:
+                self._recent_logs.append(line)
+            if "ERR" in line or "error" in line.lower():
+                with self._lock:
+                    self._last_error = line[:300]
+                trace_logger.log("TUNNEL", line[:300], level="WARN")
+        rc = proc.poll()
+        trace_logger.log("TUNNEL", f"cloudflared exited with code={rc}")
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=4.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            trace_logger.log("TUNNEL", "Stopped cloudflared tunnel cleanly")
+        return self.get_status()
+
+    def _build_status_locked(self) -> dict[str, Any]:
+        enabled, hostname, setup_completed = self._get_db_state()
+        binary = self.find_cloudflared_binary()
+        token = self._read_token()
+        running = self._proc is not None and self._proc.poll() is None
+        return {
+            "installed": binary is not None,
+            "binary_path": binary,
+            "running": running,
+            "enabled": enabled,
+            "setup_completed": setup_completed,
+            "has_token": bool(token),
+            "masked_token": _mask_token(token),
+            "public_hostname": hostname,
+            "local_target": f"http://127.0.0.1:{settings.PORT}",
+            "last_error": self._last_error,
+            "recent_logs": list(self._recent_logs),
+        }
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            return self._build_status_locked()
+
+
+tunnel_manager = TunnelManager()

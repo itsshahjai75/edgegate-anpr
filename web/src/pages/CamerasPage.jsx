@@ -1,0 +1,995 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Camera,
+  Crop,
+  Edit2,
+  PauseCircle,
+  PlayCircle,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Wifi,
+  X,
+} from 'lucide-react';
+import api, { buildMediaUrl } from '../api/client';
+import StatusBadge from '../components/StatusBadge';
+
+const EMPTY_CAM = {
+  name: '',
+  source_url: 'rtsp://admin:password@192.168.1.200:554/Streaming/Channels/101',
+  gate_name: 'Main Gate',
+  camera_type: 'ENTRY',
+  speed_profile: 'HIGH_SPEED_25KMH',
+  is_active: true,
+  plate_confidence_threshold: 0.5,
+  logo_confidence_threshold: 0.72,
+  cooldown_seconds: 5,
+  barrier_driver: 'MOCK',
+  barrier_config: {},
+};
+
+function parseTargets(raw) {
+  return String(raw || '')
+    .split(/[\n,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export default function CamerasPage({ serviceStatus }) {
+  const [cameras, setCameras] = useState([]);
+  const [camStatuses, setCamStatuses] = useState({});
+  const [availablePorts, setAvailablePorts] = useState([]);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingId, setEditingId] = useState(null);
+  const [form, setForm] = useState(EMPTY_CAM);
+  const [httpRelayUrls, setHttpRelayUrls] = useState('');
+  const [httpCloseUrls, setHttpCloseUrls] = useState('');
+  const [httpUsername, setHttpUsername] = useState('');
+  const [httpPassword, setHttpPassword] = useState('');
+  const [usbPortsText, setUsbPortsText] = useState('COM17');
+  const [relayPolicy, setRelayPolicy] = useState('ANY');
+  const [reverseSensorUrl, setReverseSensorUrl] = useState('');
+  const [testResults, setTestResults] = useState({});
+  const [modalPreviewLive, setModalPreviewLive] = useState(false);
+  const [modalProbe, setModalProbe] = useState(null);
+  const [discovery, setDiscovery] = useState(null);
+  const [discovering, setDiscovering] = useState(false);
+  const [checkingAll, setCheckingAll] = useState(false);
+  const [togglingId, setTogglingId] = useState(null);
+  const [roiCam, setRoiCam] = useState(null);
+  const [plateRoi, setPlateRoi] = useState({ x: 0.1, y: 0.5, w: 0.8, h: 0.4 });
+  const [windRoi, setWindRoi] = useState({ x: 0.2, y: 0.1, w: 0.6, h: 0.35 });
+  const [activeRoiTarget, setActiveRoiTarget] = useState('plate');
+  const [dragStart, setDragStart] = useState(null);
+  const [error, setError] = useState('');
+  const roiStageRef = useRef(null);
+
+  const loadCameras = async () => {
+    const [camRes, stRes, portRes] = await Promise.all([
+      api.get('/api/cameras'),
+      api.get('/api/cameras/status/all').catch(() => ({ data: [] })),
+      api.get('/api/system/ports').catch(() => ({ data: { serial_ports: [] } })),
+    ]);
+    setCameras(camRes.data);
+    const map = {};
+    (stRes.data || []).forEach((s) => {
+      map[s.camera_id] = s;
+    });
+    setCamStatuses(map);
+    setAvailablePorts(portRes.data?.serial_ports || []);
+  };
+
+  useEffect(() => {
+    loadCameras();
+  }, []);
+
+  const runAutoDiscover = async (applyDefaults = false) => {
+    setDiscovering(true);
+    try {
+      const res = await api.get('/api/system/auto-discover', {
+        params: { include_webcams: true, include_lan: true },
+      });
+      setDiscovery(res.data);
+      setAvailablePorts(res.data?.usb_ports || []);
+      if (applyDefaults) {
+        const d = res.data;
+        if (d.recommended_usb_port) setUsbPortsText(d.recommended_usb_port);
+        if (d.recommended_http_relay_url) setHttpRelayUrls(d.recommended_http_relay_url);
+        setForm((prev) => ({
+          ...prev,
+          source_url:
+            d.lan_cameras?.[0]?.suggested_rtsp_url ||
+            d.webcams?.[0]?.source_url ||
+            prev.source_url,
+          barrier_driver: d.recommended_barrier_driver || prev.barrier_driver,
+        }));
+      }
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  const openCreate = () => {
+    setEditingId(null);
+    setForm(EMPTY_CAM);
+    setHttpRelayUrls('http://192.168.1.241:1880/relay/edgegate?turn=on');
+    setHttpCloseUrls('');
+    setHttpUsername('');
+    setHttpPassword('');
+    setUsbPortsText('COM17');
+    setRelayPolicy('ANY');
+    setReverseSensorUrl('');
+    setModalProbe(null);
+    setModalPreviewLive(true);
+    setError('');
+    setModalOpen(true);
+    runAutoDiscover(true);
+  };
+
+  const openEdit = (cam) => {
+    const cfg = cam.barrier_config || {};
+    const existingHttp =
+      Array.isArray(cfg.http_open_urls) && cfg.http_open_urls.length
+        ? cfg.http_open_urls.join('\n')
+        : cfg.http_open_url || cfg.http_relay_url || '';
+    const existingClose =
+      Array.isArray(cfg.http_close_urls) && cfg.http_close_urls.length
+        ? cfg.http_close_urls.join('\n')
+        : cfg.http_close_url || '';
+    const existingUsb =
+      Array.isArray(cfg.usb_ports) && cfg.usb_ports.length
+        ? cfg.usb_ports.join(', ')
+        : cfg.serial_port || 'COM17';
+
+    setEditingId(cam.id);
+    setForm({
+      name: cam.name,
+      source_url: cam.source_url,
+      gate_name: cam.gate_name,
+      camera_type: cam.camera_type || 'ENTRY',
+      speed_profile: cam.speed_profile || 'HIGH_SPEED_25KMH',
+      is_active: cam.is_active,
+      plate_confidence_threshold: cam.plate_confidence_threshold,
+      logo_confidence_threshold: cam.logo_confidence_threshold,
+      cooldown_seconds: cam.cooldown_seconds,
+      barrier_driver: cam.barrier_driver,
+      barrier_config: cfg,
+    });
+    setHttpRelayUrls(existingHttp);
+    setHttpCloseUrls(existingClose === existingHttp ? '' : existingClose);
+    setHttpUsername(cfg.http_username || '');
+    setHttpPassword(cfg.http_password || '');
+    setUsbPortsText(existingUsb);
+    setRelayPolicy(cfg.relay_policy || cfg.dual_policy || 'ANY');
+    setReverseSensorUrl(cfg.reverse_sensor_url || '');
+    setModalProbe(null);
+    setModalPreviewLive(true);
+    setError('');
+    setModalOpen(true);
+  };
+
+  const applyCameraRelayPreset = () => {
+    const raw = (form.source_url || '').trim();
+    const afterScheme = raw.includes('://') ? raw.split('://', 2)[1] : raw;
+    const authority = afterScheme.split('/')[0] || '';
+    const lastAt = authority.lastIndexOf('@');
+    let host = authority;
+    let user = '';
+    let pass = '';
+    if (lastAt !== -1) {
+      const userInfo = authority.slice(0, lastAt);
+      host = authority.slice(lastAt + 1);
+      const colonIdx = userInfo.indexOf(':');
+      if (colonIdx !== -1) {
+        user = decodeURIComponent(userInfo.slice(0, colonIdx));
+        pass = decodeURIComponent(userInfo.slice(colonIdx + 1));
+      } else {
+        user = decodeURIComponent(userInfo);
+      }
+    }
+    const camIp = host.split(':')[0] || '192.168.1.248';
+    setHttpRelayUrls(
+      `http://${camIp}/cpapi/configManager.cgi?action=setConfig&AlarmOut[0].Mode=1`
+    );
+    setHttpCloseUrls(
+      `http://${camIp}/cpapi/configManager.cgi?action=setConfig&AlarmOut[0].Mode=2`
+    );
+    if (user) setHttpUsername(user);
+    if (pass) setHttpPassword(pass);
+  };
+
+  const handleSave = async (e) => {
+    e.preventDefault();
+    setError('');
+    const httpList = parseTargets(httpRelayUrls);
+    const closeList = parseTargets(httpCloseUrls);
+    const effectiveClose = closeList.length ? closeList : [];
+    const usbList = parseTargets(usbPortsText);
+    const httpAuthFields = {
+      ...(httpUsername.trim() ? { http_username: httpUsername.trim() } : {}),
+      ...(httpPassword ? { http_password: httpPassword, http_auth_type: 'auto' } : {}),
+    };
+
+    const barrierConfig =
+      form.barrier_driver === 'USB_AND_HTTP'
+        ? {
+            http_open_urls: httpList,
+            ...(effectiveClose.length ? { http_close_urls: effectiveClose, http_close_url: effectiveClose[0] } : {}),
+            http_open_url: httpList[0] || '',
+            ...httpAuthFields,
+            usb_ports: usbList,
+            serial_port: usbList[0] || 'COM17',
+            pulse_seconds: 1.0,
+            relay_policy: relayPolicy,
+            dual_policy: relayPolicy,
+          }
+        : form.barrier_driver === 'HTTP_RELAY'
+        ? {
+            http_open_urls: httpList,
+            ...(effectiveClose.length ? { http_close_urls: effectiveClose, http_close_url: effectiveClose[0] } : {}),
+            http_open_url: httpList[0] || '',
+            ...httpAuthFields,
+            relay_policy: relayPolicy,
+          }
+        : form.barrier_driver === 'USB_RELAY'
+        ? {
+            usb_ports: usbList,
+            serial_port: usbList[0] || 'COM17',
+            pulse_seconds: 1.0,
+            relay_policy: relayPolicy,
+          }
+        : {};
+
+    if (reverseSensorUrl.trim()) {
+      barrierConfig.reverse_sensor_url = reverseSensorUrl.trim();
+    }
+
+    const payload = {
+      ...form,
+      plate_confidence_threshold: Number(form.plate_confidence_threshold),
+      logo_confidence_threshold: Number(form.logo_confidence_threshold),
+      cooldown_seconds: Number(form.cooldown_seconds),
+      barrier_config: barrierConfig,
+    };
+    try {
+      if (editingId) {
+        await api.put(`/api/cameras/${editingId}`, payload);
+      } else {
+        await api.post('/api/cameras', payload);
+      }
+      setModalOpen(false);
+      await loadCameras();
+    } catch (err) {
+      setError(err.response?.data?.detail || 'Failed to save camera.');
+    }
+  };
+
+  const handleToggle = async (id) => {
+    setTogglingId(id);
+    try {
+      await api.patch(`/api/cameras/${id}/toggle`);
+      await loadCameras();
+    } finally {
+      setTogglingId(null);
+    }
+  };
+
+  const handleCheckAll = async () => {
+    setCheckingAll(true);
+    try {
+      const res = await api.post('/api/cameras/check-all');
+      const map = {};
+      (res.data?.cameras || []).forEach((s) => {
+        map[s.camera_id] = s;
+      });
+      setCamStatuses(map);
+    } finally {
+      setCheckingAll(false);
+    }
+  };
+
+  const handleTest = async (id) => {
+    const res = await api.post(`/api/cameras/${id}/test`);
+    setTestResults((prev) => ({ ...prev, [id]: res.data }));
+  };
+
+  const handleDelete = async (id) => {
+    await api.delete(`/api/cameras/${id}`);
+    await loadCameras();
+  };
+
+  const openRoiEditor = (cam) => {
+    setRoiCam(cam);
+    setPlateRoi(cam.plate_roi);
+    setWindRoi(cam.windshield_roi);
+    setActiveRoiTarget('plate');
+  };
+
+  const getRelCoords = (evt) => {
+    const rect = roiStageRef.current.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (evt.clientX - rect.left) / rect.width));
+    const y = Math.max(0, Math.min(1, (evt.clientY - rect.top) / rect.height));
+    return { x, y };
+  };
+
+  const onMouseDownStage = (evt) => {
+    if (!roiStageRef.current) return;
+    setDragStart(getRelCoords(evt));
+  };
+
+  const onMouseUpStage = (evt) => {
+    if (!dragStart || !roiStageRef.current) return;
+    const end = getRelCoords(evt);
+    const box = {
+      x: Number(Math.min(dragStart.x, end.x).toFixed(3)),
+      y: Number(Math.min(dragStart.y, end.y).toFixed(3)),
+      w: Number(Math.max(0.05, Math.abs(end.x - dragStart.x)).toFixed(3)),
+      h: Number(Math.max(0.05, Math.abs(end.y - dragStart.y)).toFixed(3)),
+    };
+    if (activeRoiTarget === 'plate') {
+      setPlateRoi(box);
+    } else {
+      setWindRoi(box);
+    }
+    setDragStart(null);
+  };
+
+  const saveRoi = async () => {
+    if (!roiCam) return;
+    await api.patch(`/api/cameras/${roiCam.id}/roi`, {
+      plate_roi: plateRoi,
+      windshield_roi: windRoi,
+    });
+    setRoiCam(null);
+    await loadCameras();
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold text-white">Cameras, Gates &amp; Live Vision</h2>
+          <p className="text-xs text-slate-400">
+            Supports 2+ cameras per shared barrier, 2+ HTTP/USB relays (Either/Or), 1-click Pause/Enable, and 15-min auto health audit
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={checkingAll}
+            onClick={handleCheckAll}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-3 py-2 text-xs font-semibold text-sky-300"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${checkingAll ? 'animate-spin' : ''}`} />
+            Check All Status (15m Audit)
+          </button>
+          <button
+            type="button"
+            onClick={openCreate}
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 px-4 py-2 text-sm font-semibold text-slate-950"
+          >
+            <Plus className="h-4 w-4" />
+            Add Camera
+          </button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {cameras.map((cam) => {
+          const probe = testResults[cam.id];
+          const live = camStatuses[cam.id] || {};
+          const servicePaused = serviceStatus && serviceStatus.service_enabled === false;
+          const statusLabel = servicePaused
+            ? 'SERVICE_PAUSED'
+            : !cam.is_active
+            ? 'PAUSED'
+            : live.status || 'ONLINE';
+          const streamUrl = buildMediaUrl(`/api/cameras/${cam.id}/stream?overlay=true`);
+
+          return (
+            <div
+              key={cam.id}
+              className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-3"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-base font-bold text-white flex items-center gap-2">
+                    <Camera className="h-4 w-4 text-emerald-400" />
+                    {cam.name}
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Gate: {cam.gate_name} · Driver: {cam.barrier_driver} · Cooldown: {cam.cooldown_seconds}s
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <StatusBadge value={statusLabel} />
+                </div>
+              </div>
+
+              {/* Live Vision Preview on Portal */}
+              <div className="relative aspect-video rounded-xl overflow-hidden bg-slate-950 border border-slate-800">
+                <img
+                  src={streamUrl}
+                  alt={`${cam.name} live vision`}
+                  className="w-full h-full object-contain"
+                />
+                <span className="absolute top-2 left-2 rounded bg-slate-950/80 border border-slate-700 px-2 py-0.5 text-[10px] font-mono text-slate-300">
+                  {live.resolution || 'Live Proxy'} {live.fps ? `· ${live.fps} FPS` : ''}
+                </span>
+              </div>
+
+              <div className="rounded-lg bg-slate-950 px-3 py-2 text-xs font-mono text-slate-300 truncate border border-slate-800">
+                {cam.source_url}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-xs text-slate-400">
+                <div>Plate Threshold: {(cam.plate_confidence_threshold * 100).toFixed(0)}%</div>
+                <div>Logo Threshold: {(cam.logo_confidence_threshold * 100).toFixed(0)}%</div>
+              </div>
+
+              {live.last_checked_at && (
+                <div className="text-[11px] text-slate-500">
+                  Last 15-min audit: {new Date(live.last_checked_at).toLocaleString()}
+                </div>
+              )}
+
+              {probe && (
+                <div
+                  className={`rounded-lg px-3 py-2 text-xs border ${
+                    probe.reachable
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                      : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                  }`}
+                >
+                  {probe.reachable
+                    ? `Reachable: ${probe.width}x${probe.height} @ ${probe.fps} FPS`
+                    : `Offline: ${probe.error}`}
+                </div>
+              )}
+
+              <div className="pt-1 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={togglingId === cam.id}
+                  onClick={() => handleToggle(cam.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+                    cam.is_active
+                      ? 'border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                      : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                  }`}
+                >
+                  {cam.is_active ? (
+                    <>
+                      <PauseCircle className="h-3.5 w-3.5" />
+                      Pause
+                    </>
+                  ) : (
+                    <>
+                      <PlayCircle className="h-3.5 w-3.5" />
+                      Enable
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleTest(cam.id)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs text-white"
+                >
+                  <Wifi className="h-3.5 w-3.5 text-sky-400" />
+                  Test Stream
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openRoiEditor(cam)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 px-3 py-1.5 text-xs text-emerald-300"
+                >
+                  <Crop className="h-3.5 w-3.5" />
+                  Edit ROIs
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openEdit(cam)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+                >
+                  <Edit2 className="h-3.5 w-3.5" />
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDelete(cam.id)}
+                  className="ml-auto inline-flex items-center gap-1 rounded-lg border border-rose-500/30 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-500/15"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Create/Edit Camera Modal */}
+      {modalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-base font-bold text-white">
+                {editingId ? 'Edit Camera & Gate' : 'Add Camera & Gate'}
+              </h3>
+              <button type="button" onClick={() => setModalOpen(false)} className="text-slate-400 hover:text-white">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            {error && (
+              <div className="mb-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                {error}
+              </div>
+            )}
+            <form onSubmit={handleSave} className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Camera Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">
+                    Shared Gate / Barrier Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={form.gate_name}
+                    onChange={(e) => setForm({ ...form, gate_name: e.target.value })}
+                    placeholder="Use same name for 2 cams on 1 barrier"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Camera Type (Entry / Exit)</label>
+                  <select
+                    value={form.camera_type}
+                    onChange={(e) => setForm({ ...form, camera_type: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  >
+                    <option value="ENTRY">ENTRY (Check-In)</option>
+                    <option value="EXIT">EXIT (Check-Out)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Speed Optimization</label>
+                  <select
+                    value={form.speed_profile}
+                    onChange={(e) => setForm({ ...form, speed_profile: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  >
+                    <option value="HIGH_SPEED_25KMH">20-25 km/h Fast Gate Scan (Recommended)</option>
+                    <option value="STANDARD">Standard Speed</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-emerald-300">
+                    Live Camera Preview (Verify Stream Before Saving)
+                  </span>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => runAutoDiscover(true)}
+                      disabled={discovering}
+                      className="rounded border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-[11px] text-sky-200"
+                    >
+                      {discovering ? 'Scanning...' : 'Auto-Scan Hardware'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const res = await api.post('/api/cameras/test-url', {
+                            source_url: form.source_url,
+                          });
+                          setModalProbe(res.data);
+                          setModalPreviewLive(true);
+                        } catch {
+                          setModalProbe({ reachable: false, error: 'Failed to test URL' });
+                        }
+                      }}
+                      className="rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[11px] text-emerald-200"
+                    >
+                      Check Active Status
+                    </button>
+                  </div>
+                </div>
+                {discovery && (discovery.lan_cameras?.length > 0 || discovery.webcams?.length > 0) && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {discovery.lan_cameras.map((c, idx) => (
+                      <button
+                        key={`lan-${idx}`}
+                        type="button"
+                        onClick={() => setForm({ ...form, source_url: c.suggested_rtsp_url })}
+                        className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-sky-300 hover:border-sky-400"
+                      >
+                        Use {c.label}
+                      </button>
+                    ))}
+                    {discovery.webcams.map((w, idx) => (
+                      <button
+                        key={`cam-${idx}`}
+                        type="button"
+                        onClick={() => setForm({ ...form, source_url: w.source_url })}
+                        className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-emerald-300 hover:border-emerald-400"
+                      >
+                        Use {w.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {modalProbe && (
+                  <div
+                    className={`text-[11px] px-2.5 py-1.5 rounded ${
+                      modalProbe.reachable
+                        ? 'bg-emerald-500/15 text-emerald-200'
+                        : 'bg-rose-500/15 text-rose-200'
+                    }`}
+                  >
+                    {modalProbe.reachable
+                      ? `ACTIVE: ${modalProbe.width}x${modalProbe.height} @ ${modalProbe.fps} FPS`
+                      : `OFFLINE / ISSUE: ${modalProbe.error}`}
+                  </div>
+                )}
+                {modalPreviewLive && form.source_url && (
+                  <div className="aspect-video bg-black rounded-lg overflow-hidden border border-slate-800">
+                    <img
+                      src={buildMediaUrl(
+                        `/api/cameras/preview-stream?source_url=${encodeURIComponent(form.source_url)}`
+                      )}
+                      alt="Live Preview"
+                      className="w-full h-full object-contain"
+                    />
+                  </div>
+                )}
+                <p className="text-[10px] text-slate-400">
+                  20-25 km/h Tip: Set camera shutter to 1/1000s and 25+ FPS for razor-sharp plate capture.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">
+                  Source URL (rtsp://, webcam://0, or file://...)
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={form.source_url}
+                  onChange={(e) => setForm({ ...form, source_url: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+                />
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-1.5">
+                <label className="block text-xs text-slate-300">
+                  Reverse-Log Sensor URL (Optional — Polls IR Remote / Boom Limit Switch)
+                </label>
+                <input
+                  type="text"
+                  value={reverseSensorUrl}
+                  onChange={(e) => setReverseSensorUrl(e.target.value)}
+                  placeholder="http://192.168.1.241:1880/barrier/state (returns 1 or true when open)"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-white"
+                />
+                {editingId && (
+                  <p className="text-[10px] text-sky-300 font-mono">
+                    Or push from Barrier / IP Cam Alarm-In: POST /api/barrier/{editingId}/reverse-trigger
+                  </p>
+                )}
+              </div>
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Plate Threshold</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.1"
+                    max="1.0"
+                    value={form.plate_confidence_threshold}
+                    onChange={(e) => setForm({ ...form, plate_confidence_threshold: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Logo Threshold</label>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.1"
+                    max="1.0"
+                    value={form.logo_confidence_threshold}
+                    onChange={(e) => setForm({ ...form, logo_confidence_threshold: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Cooldown (s)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="300"
+                    value={form.cooldown_seconds}
+                    onChange={(e) => setForm({ ...form, cooldown_seconds: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Barrier Driver (Optional)</label>
+                  <select
+                    value={form.barrier_driver}
+                    onChange={(e) => setForm({ ...form, barrier_driver: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  >
+                    <option value="NONE">NONE (Monitor Only — No Boom Barrier)</option>
+                    <option value="MOCK">MOCK (Simulation)</option>
+                    <option value="USB_AND_HTTP">USB_AND_HTTP (2+ USB &amp; 2+ HTTP)</option>
+                    <option value="HTTP_RELAY">HTTP_RELAY (1 or 2+ HTTP URLs)</option>
+                    <option value="USB_RELAY">USB_RELAY (1 or 2+ USB COMs)</option>
+                  </select>
+                </div>
+                <div className="flex items-end pb-2">
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={form.is_active}
+                      onChange={(e) => setForm({ ...form, is_active: e.target.checked })}
+                    />
+                    Camera Active (Auto AI Scan)
+                  </label>
+                </div>
+              </div>
+
+              {form.barrier_driver !== 'MOCK' && form.barrier_driver !== 'NONE' && (
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">
+                    Multi-Relay Condition
+                  </label>
+                  <select
+                    value={relayPolicy}
+                    onChange={(e) => setRelayPolicy(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  >
+                    <option value="ANY">Either / Or (ANY relay accepted opens gate)</option>
+                    <option value="ALL">Strict ALL (Every configured relay must accept)</option>
+                  </select>
+                </div>
+              )}
+
+              {(form.barrier_driver === 'HTTP_RELAY' || form.barrier_driver === 'USB_AND_HTTP') && (
+                <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-sky-300">
+                      HTTP / Camera Built-In Relay Settings
+                    </span>
+                    <button
+                      type="button"
+                      onClick={applyCameraRelayPreset}
+                      className="rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 px-2.5 py-1 text-[11px] font-semibold text-sky-200"
+                    >
+                      Auto-Fill CP Plus Camera Relay (from Source URL)
+                    </button>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">
+                      HTTP Open / Trigger URLs (1 per line or comma-separated)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={httpRelayUrls}
+                      onChange={(e) => setHttpRelayUrls(e.target.value)}
+                      placeholder="http://192.168.1.248/cpapi/configManager.cgi?action=setConfig&AlarmOut[0].Mode=1"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">
+                      HTTP Close / Reset URLs (optional — auto-sets Mode=2 for CP Plus if blank)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={httpCloseUrls}
+                      onChange={(e) => setHttpCloseUrls(e.target.value)}
+                      placeholder="http://192.168.1.248/cpapi/configManager.cgi?action=setConfig&AlarmOut[0].Mode=2"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-xs text-slate-300 mb-1">
+                        Relay Auth Username (Digest/Basic)
+                      </label>
+                      <input
+                        type="text"
+                        value={httpUsername}
+                        onChange={(e) => setHttpUsername(e.target.value)}
+                        placeholder="admin (optional)"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-300 mb-1">
+                        Relay Auth Password
+                      </label>
+                      <input
+                        type="password"
+                        value={httpPassword}
+                        onChange={(e) => setHttpPassword(e.target.value)}
+                        placeholder="Camera password (optional)"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+              {(form.barrier_driver === 'USB_RELAY' || form.barrier_driver === 'USB_AND_HTTP') && (
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">
+                    USB Serial COM Ports (comma-separated for 2+ USB relays, non-default e.g. COM17, COM18)
+                  </label>
+                  <input
+                    type="text"
+                    value={usbPortsText}
+                    onChange={(e) => setUsbPortsText(e.target.value)}
+                    placeholder="COM17, COM18"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+                  />
+                  {availablePorts.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {availablePorts.map((p) => (
+                        <button
+                          key={p.device}
+                          type="button"
+                          onClick={() => {
+                            const cur = parseTargets(usbPortsText);
+                            if (!cur.includes(p.device)) {
+                              setUsbPortsText([...cur, p.device].join(', '));
+                            }
+                          }}
+                          className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] font-mono text-sky-300 hover:bg-slate-700"
+                        >
+                          + {p.device}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="pt-2 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setModalOpen(false)}
+                  className="rounded-lg border border-slate-700 px-4 py-2 text-xs text-slate-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-lg bg-emerald-500 hover:bg-emerald-400 px-4 py-2 text-xs font-semibold text-slate-950"
+                >
+                  Save Camera
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Interactive Visual ROI Editor Modal */}
+      {roiCam && (
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+          <div className="w-full max-w-3xl rounded-2xl border border-slate-700 bg-slate-900 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-white">Visual ROI Editor — {roiCam.name}</h3>
+                <p className="text-xs text-slate-400">
+                  Select a zone below and click-drag on the camera snapshot to set the detection box
+                </p>
+              </div>
+              <button type="button" onClick={() => setRoiCam(null)} className="text-slate-400 hover:text-white">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveRoiTarget('plate')}
+                className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+                  activeRoiTarget === 'plate'
+                    ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300'
+                    : 'border-slate-700 bg-slate-950 text-slate-400'
+                }`}
+              >
+                Draw License Plate ROI (Green)
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveRoiTarget('windshield')}
+                className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+                  activeRoiTarget === 'windshield'
+                    ? 'border-amber-400 bg-amber-500/20 text-amber-300'
+                    : 'border-slate-700 bg-slate-950 text-slate-400'
+                }`}
+              >
+                Draw Windshield Logo ROI (Amber)
+              </button>
+            </div>
+
+            <div
+              ref={roiStageRef}
+              onMouseDown={onMouseDownStage}
+              onMouseUp={onMouseUpStage}
+              className="relative aspect-video bg-slate-950 rounded-xl overflow-hidden border border-slate-700 cursor-crosshair select-none"
+            >
+              <img
+                src={buildMediaUrl(`/api/cameras/${roiCam.id}/snapshot`)}
+                alt="ROI calibration snapshot"
+                draggable={false}
+                className="w-full h-full object-fill pointer-events-none"
+              />
+              <div
+                style={{
+                  left: `${plateRoi.x * 100}%`,
+                  top: `${plateRoi.y * 100}%`,
+                  width: `${plateRoi.w * 100}%`,
+                  height: `${plateRoi.h * 100}%`,
+                }}
+                className="absolute border-2 border-emerald-400 bg-emerald-500/15 pointer-events-none"
+              >
+                <span className="bg-emerald-500 text-slate-950 text-[10px] font-bold px-1.5 py-0.5">
+                  PLATE ROI
+                </span>
+              </div>
+              <div
+                style={{
+                  left: `${windRoi.x * 100}%`,
+                  top: `${windRoi.y * 100}%`,
+                  width: `${windRoi.w * 100}%`,
+                  height: `${windRoi.h * 100}%`,
+                }}
+                className="absolute border-2 border-amber-400 bg-amber-500/15 pointer-events-none"
+              >
+                <span className="bg-amber-400 text-slate-950 text-[10px] font-bold px-1.5 py-0.5">
+                  WINDSHIELD ROI
+                </span>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRoiCam(null)}
+                className="rounded-lg border border-slate-700 px-4 py-2 text-xs text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={saveRoi}
+                className="rounded-lg bg-emerald-500 hover:bg-emerald-400 px-4 py-2 text-xs font-semibold text-slate-950"
+              >
+                Save ROIs
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

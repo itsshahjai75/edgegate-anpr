@@ -1,0 +1,741 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Activity,
+  Bell,
+  Copy,
+  Cpu,
+  Database,
+  Download,
+  FileText,
+  Globe,
+  HardDrive,
+  KeyRound,
+  PauseCircle,
+  PlayCircle,
+  Power,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  Wifi,
+} from 'lucide-react';
+import api, { buildMediaUrl, downloadAuthenticatedFile } from '../api/client';
+
+export default function SettingsPage({ wsConnected, serviceStatus, onToggleService }) {
+  const [health, setHealth] = useState(null);
+  const [netInfo, setNetInfo] = useState(null);
+  const [availablePorts, setAvailablePorts] = useState([]);
+  const [pauseReason, setPauseReason] = useState('Demo Paused / Avoid Other ANPR Clash');
+  const [settings, setSettings] = useState({
+    service_enabled: true,
+    service_disabled_reason: '',
+    barrier_mode: 'MOCK',
+    simulation_mode: true,
+    default_cooldown_seconds: 5,
+    camera_check_interval_minutes: 15,
+    auto_open_threshold: 0.50,
+    guard_confirm_threshold: 0.0,
+    reverse_logging_enabled: true,
+    vehicle_only_mode: true,
+    retention_days: 30,
+    webhook_url: '',
+    fcm_enabled: false,
+    http_relay_url: '',
+    usb_relay_port: '',
+  });
+  const [tunnel, setTunnel] = useState(null);
+  const [tunnelHost, setTunnelHost] = useState('');
+  const [tunnelToken, setTunnelToken] = useState('');
+  const [traceLogs, setTraceLogs] = useState({ log_file: '', size_bytes: 0, lines: [] });
+  const [retention, setRetention] = useState(null);
+  const [licenseInfo, setLicenseInfo] = useState(null);
+  const [licenseKeyInput, setLicenseKeyInput] = useState('');
+  const [queueStats, setQueueStats] = useState({ pending: 0, sent: 0, failed: 0 });
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [statusMsg, setStatusMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+
+  const loadAll = async () => {
+    const [hRes, sRes, qRes, nRes, tRes, lRes, pRes, retRes, licRes] = await Promise.all([
+      api.get('/health'),
+      api.get('/api/settings'),
+      api.get('/api/alerts/queue?limit=10'),
+      api.get('/api/system/network').catch(() => ({ data: null })),
+      api.get('/api/tunnel/status').catch(() => ({ data: null })),
+      api.get('/api/logs/trace?lines=120').catch(() => ({ data: { log_file: '', size_bytes: 0, lines: [] } })),
+      api.get('/api/system/ports').catch(() => ({ data: { serial_ports: [] } })),
+      api.get('/api/system/retention').catch(() => ({ data: null })),
+      api.get('/api/system/license').catch(() => ({ data: null })),
+    ]);
+    setHealth(hRes.data);
+    setSettings(sRes.data);
+    setQueueStats(qRes.data.counts);
+    if (nRes.data) setNetInfo(nRes.data);
+    if (tRes.data) {
+      setTunnel(tRes.data);
+      setTunnelHost(tRes.data.public_hostname || '');
+    }
+    if (lRes.data) setTraceLogs(lRes.data);
+    setAvailablePorts(pRes.data?.serial_ports || []);
+    if (retRes.data) setRetention(retRes.data);
+    if (licRes.data) setLicenseInfo(licRes.data);
+  };
+
+  useEffect(() => {
+    loadAll();
+  }, []);
+
+  const refreshTraceLogs = async () => {
+    try {
+      const res = await api.get('/api/logs/trace?lines=200');
+      setTraceLogs(res.data);
+    } catch {
+      // ignore transient error
+    }
+  };
+
+  const copyTraceLogs = async () => {
+    try {
+      await navigator.clipboard.writeText((traceLogs.lines || []).join('\n'));
+      setStatusMsg('Point-to-point trace logs copied to clipboard.');
+    } catch {
+      setErrorMsg('Clipboard unavailable; use Download .log instead.');
+    }
+  };
+
+  const saveSettings = async (e) => {
+    e.preventDefault();
+    setStatusMsg('');
+    setErrorMsg('');
+    try {
+      const res = await api.put('/api/settings', {
+        ...settings,
+        default_cooldown_seconds: Number(settings.default_cooldown_seconds) || 5,
+        camera_check_interval_minutes: Number(settings.camera_check_interval_minutes) || 15,
+        auto_open_threshold: Math.max(0.1, Math.min(1.0, Number(settings.auto_open_threshold ?? 0.5))),
+        guard_confirm_threshold: Math.max(0.0, Math.min(0.95, Number(settings.guard_confirm_threshold ?? 0.0))),
+        retention_days: Math.max(1, Math.min(365, Number(settings.retention_days ?? 30))),
+      });
+      setSettings(res.data);
+      setStatusMsg('Edge system settings saved.');
+    } catch (err) {
+      setErrorMsg(err.response?.data?.detail || 'Failed to update settings.');
+    }
+  };
+
+  const saveTunnelConfig = async (enabledOverride) => {
+    setStatusMsg('');
+    setErrorMsg('');
+    try {
+      const payload = {
+        public_hostname: tunnelHost,
+        ...(tunnelToken.trim() ? { tunnel_token: tunnelToken.trim() } : {}),
+        ...(typeof enabledOverride === 'boolean' ? { enabled: enabledOverride } : {}),
+      };
+      const res = await api.put('/api/tunnel/config', payload);
+      setTunnel(res.data);
+      setTunnelToken('');
+      setStatusMsg(
+        typeof enabledOverride === 'boolean'
+          ? enabledOverride
+            ? 'Cloudflare Tunnel started securely.'
+            : 'Cloudflare Tunnel stopped.'
+          : 'Cloudflare Tunnel configuration saved.'
+      );
+    } catch (err) {
+      setErrorMsg(err.response?.data?.detail || 'Cloudflare Tunnel update failed.');
+    }
+  };
+
+  const updatePassword = async (e) => {
+    e.preventDefault();
+    setStatusMsg('');
+    setErrorMsg('');
+    try {
+      await api.post('/api/auth/change-password', {
+        current_password: currentPassword,
+        new_password: newPassword,
+      });
+      setCurrentPassword('');
+      setNewPassword('');
+      setStatusMsg('Admin password updated successfully.');
+    } catch (err) {
+      setErrorMsg(err.response?.data?.detail || 'Password update failed.');
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h2 className="text-xl font-bold text-white">Edge Server Health &amp; Settings</h2>
+        <p className="text-xs text-slate-400">
+          Monitor local hardware telemetry, Dual USB + HTTP relay settings, Cloudflare Tunnel, and point-to-point diagnostic trace logs
+        </p>
+      </div>
+
+      {statusMsg && (
+        <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-sm text-emerald-200">
+          {statusMsg}
+        </div>
+      )}
+      {errorMsg && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-sm text-rose-200">
+          {errorMsg}
+        </div>
+      )}
+
+      {/* Master Service Control (1-Click Pause / Resume for Demo, Billing Lock, or Co-Existence) */}
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Power
+              className={`h-4 w-4 ${
+                serviceStatus?.service_enabled !== false ? 'text-emerald-400' : 'text-amber-400'
+              }`}
+            />
+            Master EdgeGate Service:{' '}
+            <span
+              className={
+                serviceStatus?.service_enabled !== false ? 'text-emerald-300' : 'text-amber-300'
+              }
+            >
+              {serviceStatus?.service_enabled !== false ? 'ACTIVE' : 'PAUSED / SUSPENDED'}
+            </span>
+          </div>
+          <p className="text-xs text-slate-400">
+            Pause in 1 click after a demo, for unpaid accounts, or to avoid clashing with another ANPR setup—without uninstalling.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            value={pauseReason}
+            onChange={(e) => setPauseReason(e.target.value)}
+            placeholder="Pause reason (e.g. Demo / Unpaid / Standby)"
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white w-64"
+          />
+          {serviceStatus?.service_enabled !== false ? (
+            <button
+              type="button"
+              onClick={() => onToggleService && onToggleService(false, pauseReason)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 px-3.5 py-2 text-xs font-semibold text-amber-200"
+            >
+              <PauseCircle className="h-4 w-4" />
+              Pause Service
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onToggleService && onToggleService(true, '')}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 px-3.5 py-2 text-xs font-semibold text-slate-950"
+            >
+              <PlayCircle className="h-4 w-4" />
+              Resume Service
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Health Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            <Cpu className="h-4 w-4 text-emerald-400" />
+            CPU Usage
+          </div>
+          <div className="text-2xl font-bold text-white mt-1">
+            {health ? `${health.cpu_percent}%` : '—'}
+          </div>
+        </div>
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            <HardDrive className="h-4 w-4 text-sky-400" />
+            RAM Usage
+          </div>
+          <div className="text-2xl font-bold text-white mt-1">
+            {health ? `${health.memory_percent}%` : '—'}
+          </div>
+        </div>
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            <Database className="h-4 w-4 text-emerald-400" />
+            SQLite WAL &amp; Port
+          </div>
+          <div className="text-lg font-bold text-emerald-300 mt-1">
+            {health?.wal_active ? 'WAL ACTIVE' : 'CHECK DB'} · :{netInfo?.port || health?.port || 18472}
+          </div>
+          {netInfo?.local_url && (
+            <div className="text-[11px] font-mono text-slate-400 mt-0.5 truncate">
+              LAN: {netInfo.local_url}
+            </div>
+          )}
+        </div>
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4">
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            <Wifi className="h-4 w-4 text-emerald-400" />
+            Realtime Stream
+          </div>
+          <div className="text-lg font-bold text-white mt-1">
+            {wsConnected ? 'WS Connected' : 'Reconnecting'} · {health?.ocr_ready ? 'AI Ready' : 'AI Loading'}
+          </div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <form
+          onSubmit={saveSettings}
+          className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-4"
+        >
+          <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+            <Activity className="h-4 w-4 text-emerald-400" />
+            Barrier (USB + HTTP) &amp; Offline Alert Configuration
+          </h3>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">Default Barrier Driver</label>
+              <select
+                value={settings.barrier_mode}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    barrier_mode: e.target.value,
+                    simulation_mode: e.target.value === 'MOCK',
+                  })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              >
+                <option value="NONE">NONE (Monitor Only — No Barrier)</option>
+                <option value="MOCK">MOCK (Simulation)</option>
+                <option value="USB_AND_HTTP">USB_AND_HTTP (Both USB + HTTP)</option>
+                <option value="HTTP_RELAY">HTTP_RELAY (ESP32 / Shelly)</option>
+                <option value="USB_RELAY">USB_RELAY (Serial)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">Default Cooldown (s)</label>
+              <input
+                type="number"
+                min={1}
+                max={300}
+                value={settings.default_cooldown_seconds}
+                onChange={(e) =>
+                  setSettings({ ...settings, default_cooldown_seconds: e.target.value })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                Auto-Open Gate Accuracy (%)
+              </label>
+              <input
+                type="number"
+                min={10}
+                max={100}
+                value={Math.round((Number(settings.auto_open_threshold ?? 0.5) || 0.5) * 100)}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    auto_open_threshold: Math.max(0.1, Math.min(1.0, Number(e.target.value) / 100)),
+                  })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
+              />
+              <p className="text-[10px] text-emerald-300 mt-1">
+                Default 50%: &ge; threshold auto-opens barrier
+              </p>
+            </div>
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                Guard Confirmation Min (%)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={95}
+                value={Math.round(Number(settings.guard_confirm_threshold ?? 0.0) * 100)}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    guard_confirm_threshold: Math.max(0.0, Math.min(0.95, Number(e.target.value) / 100)),
+                  })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
+              />
+              <p className="text-[10px] text-amber-300 mt-1">
+                Below auto-open holds CLOSED for guard confirm
+              </p>
+            </div>
+            <div className="col-span-2 pt-1 space-y-2">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.reverse_logging_enabled !== false}
+                  onChange={(e) =>
+                    setSettings({ ...settings, reverse_logging_enabled: e.target.checked })
+                  }
+                />
+                Enable Reverse Logging (Capture 3-angle images &amp; log Unverified on Manual / IR Remote open)
+              </label>
+              <label className="inline-flex items-center gap-2 text-xs text-emerald-200 cursor-pointer block">
+                <input
+                  type="checkbox"
+                  checked={settings.vehicle_only_mode !== false}
+                  onChange={(e) =>
+                    setSettings({ ...settings, vehicle_only_mode: e.target.checked })
+                  }
+                />
+                Vehicle-Only Priority Mode (Ignore pedestrians/shadows &amp; skip saving empty human triggers)
+              </label>
+            </div>
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                Auto-Delete Retention Days (Default 30)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={365}
+                value={settings.retention_days ?? 30}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    retention_days: Math.max(1, Math.min(365, Number(e.target.value) || 30)),
+                  })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-300 mb-1">
+              Camera Health Check Interval (minutes, default 15)
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={120}
+              value={settings.camera_check_interval_minutes ?? 15}
+              onChange={(e) =>
+                setSettings({ ...settings, camera_check_interval_minutes: e.target.value })
+              }
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-300 mb-1">
+              Global HTTP Relay URLs (comma-separated for 2+ HTTP relays)
+            </label>
+            <input
+              type="text"
+              value={settings.http_relay_url}
+              onChange={(e) => setSettings({ ...settings, http_relay_url: e.target.value })}
+              placeholder="http://192.168.1.241:1880/relay/edgegate?turn=on, http://192.168.1.242:1880/open"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-300 mb-1">
+              Global USB Relay Serial Ports (comma-separated, non-default e.g. COM17, COM18)
+            </label>
+            <input
+              type="text"
+              value={settings.usb_relay_port}
+              onChange={(e) => setSettings({ ...settings, usb_relay_port: e.target.value })}
+              placeholder="COM17, COM18 or /dev/ttyUSB0"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+            />
+            {availablePorts.length > 0 && (
+              <div className="mt-1.5 flex flex-wrap gap-1">
+                {availablePorts.map((p) => (
+                  <span
+                    key={p.device}
+                    className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] font-mono text-sky-300"
+                  >
+                    Detected: {p.device}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="pt-2 border-t border-slate-800 space-y-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-slate-300 flex items-center gap-1.5 font-medium">
+                <Bell className="h-3.5 w-3.5 text-amber-400" />
+                Optional Internet Webhook (Auto-Queued Offline)
+              </span>
+              <span className="text-slate-400">
+                Queue: {queueStats.pending} pending · {queueStats.sent} sent
+              </span>
+            </div>
+            <input
+              type="text"
+              value={settings.webhook_url}
+              onChange={(e) => setSettings({ ...settings, webhook_url: e.target.value })}
+              placeholder="https://hooks.yourdomain.com/gate-alert (optional)"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+            />
+          </div>
+
+          <button
+            type="submit"
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 px-4 py-2 text-xs font-semibold text-slate-950"
+          >
+            <Save className="h-3.5 w-3.5" />
+            Save Edge Settings
+          </button>
+        </form>
+
+        <div className="space-y-6">
+          {/* Cloudflare Tunnel Card */}
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                <Globe className="h-4 w-4 text-sky-400" />
+                Cloudflare Tunnel (Secure Remote HTTPS)
+              </h3>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                  tunnel?.running
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : 'bg-slate-800 text-slate-400'
+                }`}
+              >
+                {tunnel?.running ? 'CONNECTED' : tunnel?.installed ? 'STOPPED' : 'BINARY NOT INSTALLED'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+              Zero port-forwarding · Routes strictly to {tunnel?.local_target || 'http://127.0.0.1:18472'} · Token stored locally &amp; passed via env
+            </p>
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">Public HTTPS Hostname (for reference / Android)</label>
+              <input
+                type="text"
+                value={tunnelHost}
+                onChange={(e) => setTunnelHost(e.target.value)}
+                placeholder="https://gate.yourdomain.com"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                Tunnel Token {tunnel?.has_token ? `(Saved: ${tunnel.masked_token})` : '(from Cloudflare Zero Trust)'}
+              </label>
+              <input
+                type="password"
+                value={tunnelToken}
+                onChange={(e) => setTunnelToken(e.target.value)}
+                placeholder={tunnel?.has_token ? 'Leave blank to keep saved token' : 'Paste Cloudflare tunnel token'}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+              />
+            </div>
+            {tunnel?.last_error && (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
+                {tunnel.last_error}
+              </div>
+            )}
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => saveTunnelConfig(undefined)}
+                className="rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-white"
+              >
+                Save Tunnel Config
+              </button>
+              <button
+                type="button"
+                onClick={() => saveTunnelConfig(!tunnel?.running)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                  tunnel?.running
+                    ? 'bg-rose-500/20 text-rose-200 border border-rose-500/40'
+                    : 'bg-sky-500 hover:bg-sky-400 text-slate-950'
+                }`}
+              >
+                {tunnel?.running ? 'Stop Tunnel' : 'Save & Start Tunnel'}
+              </button>
+            </div>
+          </div>
+
+          <form
+            onSubmit={updatePassword}
+            className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-4 h-fit"
+          >
+            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+              <KeyRound className="h-4 w-4 text-emerald-400" />
+              Update Admin Password
+            </h3>
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">Current Password</label>
+              <input
+                type="password"
+                required
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">New Password (min 6 chars)</label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+            </div>
+            <button
+              type="submit"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-4 py-2 text-xs font-semibold text-white"
+            >
+              Update Password
+            </button>
+          </form>
+        </div>
+      </div>
+
+      {/* Rolling FIFO Retention + Hardware-Locked AMC License */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-3">
+          <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+            <Database className="h-4 w-4 text-emerald-400" />
+            {retention?.retention_days || settings.retention_days || 30}-Day Rolling Loop Storage (FIFO Auto-Cleanup)
+          </h3>
+          <p className="text-xs text-slate-400">
+            EdgeGate keeps {retention?.retention_days || settings.retention_days || 30} days of scan logs &amp; photos (configurable above), then automatically deletes oldest records first-in-first-out to save disk space.
+          </p>
+          {retention && (
+            <div className="grid grid-cols-2 gap-2.5 text-xs">
+              <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
+                <div className="text-slate-400">Snapshot Files</div>
+                <div className="font-bold text-white">{retention.snapshot_file_count} files</div>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
+                <div className="text-slate-400">Local Media Size</div>
+                <div className="font-bold text-white">{retention.snapshot_storage_mb} MB</div>
+              </div>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={async () => {
+              const res = await api.post('/api/system/retention/purge');
+              setStatusMsg(`FIFO cleanup complete: purged ${res.data.deleted_scans} expired scans (${res.data.deleted_files || 0} files).`);
+              await loadAll();
+            }}
+            className="rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-white"
+          >
+            Run Storage Cleanup Now
+          </button>
+        </div>
+
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-3">
+          <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 text-emerald-400" />
+            Hardware-Locked AMC &amp; IP License
+          </h3>
+          {licenseInfo && (
+            <div className="space-y-1.5 text-xs">
+              <div className="flex justify-between">
+                <span className="text-slate-400">Machine ID (Hardware Bound):</span>
+                <span className="font-mono font-bold text-emerald-300">{licenseInfo.machine_id}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">License / AMC Status:</span>
+                <span className={licenseInfo.valid ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
+                  {licenseInfo.status} (Valid until {String(licenseInfo.amc_valid_until || '-').slice(0, 10)})
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400">{licenseInfo.message}</p>
+            </div>
+          )}
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={licenseKeyInput}
+              onChange={(e) => setLicenseKeyInput(e.target.value)}
+              placeholder="Paste signed AMC license key..."
+              className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-white"
+            />
+            <button
+              type="button"
+              onClick={async () => {
+                setStatusMsg('');
+                setErrorMsg('');
+                try {
+                  const res = await api.post('/api/system/license/activate', {
+                    license_key: licenseKeyInput,
+                  });
+                  setLicenseInfo(res.data);
+                  setLicenseKeyInput('');
+                  setStatusMsg('Hardware-locked AMC license activated!');
+                } catch (err) {
+                  setErrorMsg(err.response?.data?.detail || 'Invalid license key.');
+                }
+              }}
+              className="rounded-lg bg-emerald-500 hover:bg-emerald-400 px-3 py-1.5 text-xs font-semibold text-slate-950"
+            >
+              Activate
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Standalone Point-to-Point Developer Trace Log */}
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+              <FileText className="h-4 w-4 text-emerald-400" />
+              Point-to-Point Diagnostic Trace Log (Copy-Paste Ready)
+            </h3>
+            <p className="text-[11px] font-mono text-slate-400 mt-0.5">
+              File: {traceLogs.log_file || 'logs/edgegate_trace.log'} ({traceLogs.size_bytes || 0} bytes)
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={refreshTraceLogs}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs text-white"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh
+            </button>
+            <button
+              type="button"
+              onClick={copyTraceLogs}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs text-white"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              Copy All
+            </button>
+            <button
+              type="button"
+              onClick={() => downloadAuthenticatedFile('/api/logs/trace/download', 'edgegate_trace.log')}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 px-3 py-1.5 text-xs font-semibold text-slate-950"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Download .log
+            </button>
+          </div>
+        </div>
+        <pre className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-[11px] font-mono text-slate-300 max-h-72 overflow-auto whitespace-pre-wrap">
+          {(traceLogs.lines || []).length > 0
+            ? traceLogs.lines.join('\n')
+            : 'No trace entries yet. Trigger a scan or barrier action to see millisecond point-to-point logs.'}
+        </pre>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,45 @@
+services:
+  edgegate-anpr:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: edgegate-anpr
+    restart: unless-stopped
+    network_mode: host
+    # Note: On Windows/macOS Docker Desktop, comment out `network_mode: host`
+    # and uncomment `ports` below if host networking is unavailable:
+    # ports:
+    #   - "18472:18472"
+    environment:
+      - ANPR_HOST=0.0.0.0
+      - ANPR_PORT=18472
+      - ANPR_DATA_DIR=/data
+      - ANPR_STORAGE_DIR=/storage
+      - ANPR_LOGS_DIR=/logs
+      - PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
+      - FLAGS_use_mkldnn=0
+    volumes:
+      - edgegate_data:/data
+      - edgegate_storage:/storage
+      - edgegate_logs:/logs
+    # Uncomment for USB serial relay passthrough on Linux:
+    # devices:
+    #   - /dev/ttyUSB0:/dev/ttyUSB0
+
+  # Optional: Secure remote internet access with ZERO router port-forwarding.
+  # Start with: docker compose --profile tunnel up -d
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: edgegate-cloudflared
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+    command: tunnel --no-autoupdate --url http://127.0.0.1:18472 run
+    depends_on:
+      - edgegate-anpr
+
+volumes:
+  edgegate_data:
+  edgegate_storage:
+  edgegate_logs:

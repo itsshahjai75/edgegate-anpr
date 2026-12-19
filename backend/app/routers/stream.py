@@ -1,0 +1,281 @@
+"""Authenticated MJPEG camera stream proxy, snapshot, connection testing, and 15-min check."""
+
+from __future__ import annotations
+
+import asyncio
+
+import cv2
+import numpy as np
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import Response, StreamingResponse
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models import Camera
+from app.security import get_current_user, get_current_user_media
+from app.services.camera_manager import camera_manager, draw_roi_overlay
+from app.services.service_control import is_service_enabled
+
+
+router = APIRouter(prefix="/api/cameras", tags=["Camera Stream Proxy"])
+
+
+@router.get("/status/all", dependencies=[Depends(get_current_user)])
+def list_camera_live_statuses(db: Session = Depends(get_db)) -> list[dict]:
+    """Return live online/paused/offline/fps status for every registered camera."""
+    cameras = db.query(Camera).order_by(Camera.id.asc()).all()
+    worker_map = {s["camera_id"]: s for s in camera_manager.get_all_statuses()}
+    svc_enabled = is_service_enabled()
+    result = []
+    for cam in cameras:
+        default_status = (
+            "SERVICE_PAUSED"
+            if not svc_enabled
+            else ("CONNECTING" if cam.is_active else "PAUSED")
+        )
+        w_status = worker_map.get(
+            cam.id,
+            {
+                "camera_id": cam.id,
+                "status": default_status,
+                "fps": 0.0,
+                "resolution": "",
+                "last_error": None,
+                "last_frame_at": None,
+            },
+        )
+        if not svc_enabled:
+            w_status = {**w_status, "status": "SERVICE_PAUSED", "fps": 0.0}
+        elif not cam.is_active:
+            w_status = {**w_status, "status": "PAUSED", "fps": 0.0}
+
+        result.append(
+            {
+                **w_status,
+                "name": cam.name,
+                "gate_name": cam.gate_name,
+                "camera_type": getattr(cam, "camera_type", None) or "ENTRY",
+                "speed_profile": getattr(cam, "speed_profile", None) or "HIGH_SPEED_25KMH",
+                "is_active": cam.is_active,
+                "last_checked_at": camera_manager.get_last_checked(cam.id),
+                "check_interval_minutes": round(
+                    camera_manager.get_check_interval_seconds() / 60, 1
+                ),
+            }
+        )
+    return result
+
+
+@router.post("/test-url", dependencies=[Depends(get_current_user)])
+def test_arbitrary_source_url(payload: dict) -> dict:
+    """Test any candidate camera URL before saving it."""
+    url = str(payload.get("source_url") or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="source_url is required")
+    return camera_manager.test_source_connection(url)
+
+
+@router.get("/preview-stream")
+async def preview_source_mjpeg(
+    source_url: str = Query(..., min_length=3),
+    max_frames: int = Query(default=120, ge=1, le=2000),
+    _user=Depends(get_current_user_media),
+) -> StreamingResponse:
+    """Live MJPEG preview stream during camera addition/editing so staff verify video immediately."""
+    from app.services.camera_manager import resolve_capture_source
+
+    src, is_file = resolve_capture_source(source_url)
+    cap = cv2.VideoCapture(src)
+    offline_jpg = _offline_placeholder_jpeg("Camera unreachable - check IP/credentials", (239, 68, 68))
+
+    async def gen():
+        sent = 0
+        try:
+            if not cap.isOpened():
+                yield (
+                    b"--frame\r\nContent-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(offline_jpg)}\r\n\r\n".encode("ascii")
+                    + offline_jpg
+                    + b"\r\n"
+                )
+                return
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            while sent < max_frames:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    if is_file:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        await asyncio.sleep(0.05)
+                        continue
+                    chunk = offline_jpg
+                else:
+                    enc_ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+                    chunk = buf.tobytes() if enc_ok else offline_jpg
+                yield (
+                    b"--frame\r\nContent-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(chunk)}\r\n\r\n".encode("ascii")
+                    + chunk
+                    + b"\r\n"
+                )
+                sent += 1
+                await asyncio.sleep(0.08)
+        finally:
+            cap.release()
+
+    return StreamingResponse(
+        gen(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
+
+
+@router.post("/check-all", dependencies=[Depends(get_current_user)])
+def run_camera_health_check_now() -> dict:
+    """Run immediate status audit across all active and paused cameras."""
+    return camera_manager.check_all_cameras(trigger="MANUAL_CHECK")
+
+
+@router.post("/{camera_id}/test", dependencies=[Depends(get_current_user)])
+def test_camera_connection(camera_id: int, db: Session = Depends(get_db)) -> dict:
+    """Test live connection to the camera source without exposing LAN IPs to clients."""
+    cam = db.query(Camera).filter(Camera.id == camera_id).first()
+    if not cam:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
+    return camera_manager.test_source_connection(cam.source_url)
+
+
+@router.get("/{camera_id}/snapshot")
+def get_camera_snapshot(
+    camera_id: int,
+    overlay: bool = Query(default=False),
+    _user=Depends(get_current_user_media),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Return the latest JPEG frame from the camera proxy (authenticated)."""
+    cam = db.query(Camera).filter(Camera.id == camera_id).first()
+    if not cam:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
+
+    worker = (
+        camera_manager.ensure_worker(camera_id)
+        if (cam.is_active and is_service_enabled())
+        else camera_manager.get_worker(camera_id)
+    )
+    jpg = worker.get_latest_jpeg(overlay=overlay, camera=cam) if worker else None
+    if jpg is None:
+        from app.services.camera_manager import resolve_capture_source
+
+        src, _ = resolve_capture_source(cam.source_url)
+        cap = cv2.VideoCapture(src)
+        try:
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                if overlay:
+                    frame = draw_roi_overlay(frame, cam)
+                enc_ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                if enc_ok:
+                    jpg = buf.tobytes()
+        finally:
+            cap.release()
+
+    if jpg is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Camera stream currently unavailable",
+        )
+
+    return Response(content=jpg, media_type="image/jpeg")
+
+
+def _offline_placeholder_jpeg(label: str, accent: tuple[int, int, int] = (160, 175, 195)) -> bytes:
+    img = np.zeros((360, 640, 3), dtype=np.uint8)
+    img[:] = (20, 24, 33)
+    cv2.rectangle(img, (16, 16), (624, 344), (55, 65, 81), 2)
+    cv2.putText(
+        img,
+        label[:48],
+        (48, 185),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.78,
+        accent,
+        2,
+    )
+    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+    return buf.tobytes() if ok else b""
+
+
+@router.get("/{camera_id}/stream")
+async def stream_camera_mjpeg(
+    camera_id: int,
+    overlay: bool = Query(default=False),
+    max_frames: int = Query(default=0, ge=0, le=10000),
+    _user=Depends(get_current_user_media),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """Proxy an authenticated low-latency MJPEG stream without exposing camera LAN IPs."""
+    cam = db.query(Camera).filter(Camera.id == camera_id).first()
+    if not cam:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
+
+    if cam.is_active and is_service_enabled():
+        camera_manager.ensure_worker(camera_id)
+
+    cam_snapshot = Camera(
+        id=cam.id,
+        name=cam.name,
+        source_url=cam.source_url,
+        gate_name=cam.gate_name,
+        is_active=cam.is_active,
+        plate_roi_json=cam.plate_roi_json,
+        windshield_roi_json=cam.windshield_roi_json,
+    )
+    connecting_placeholder = _offline_placeholder_jpeg(f"{cam.name}: CONNECTING...")
+    paused_placeholder = _offline_placeholder_jpeg(
+        f"{cam.name}: PAUSED BY ADMIN", accent=(56, 189, 248)
+    )
+    service_paused_placeholder = _offline_placeholder_jpeg(
+        f"{cam.name}: SERVICE PAUSED", accent=(251, 191, 36)
+    )
+
+    async def mjpeg_generator():
+        sent = 0
+        while True:
+            if not is_service_enabled():
+                chunk = service_paused_placeholder
+            else:
+                with SessionLocal_safe() as sdb:
+                    fresh = sdb.query(Camera.is_active).filter(Camera.id == camera_id).first()
+                is_active = bool(fresh[0]) if fresh is not None else False
+                if not is_active:
+                    chunk = paused_placeholder
+                else:
+                    worker = camera_manager.ensure_worker(camera_id)
+                    jpg = (
+                        worker.get_latest_jpeg(overlay=overlay, camera=cam_snapshot)
+                        if worker
+                        else None
+                    )
+                    chunk = jpg if jpg is not None else connecting_placeholder
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n"
+                + f"Content-Length: {len(chunk)}\r\n\r\n".encode("ascii")
+                + chunk
+                + b"\r\n"
+            )
+            sent += 1
+            if max_frames and sent >= max_frames:
+                break
+            await asyncio.sleep(0.066 if is_service_enabled() else 0.5)
+
+    return StreamingResponse(
+        mjpeg_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
+
+
+def SessionLocal_safe():
+    from app.database import SessionLocal
+
+    return SessionLocal()

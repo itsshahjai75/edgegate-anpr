@@ -1,0 +1,58 @@
+# Python / Virtual Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+*.c
+.pytest_cache/
+
+# Node / Web Frontend Builds
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+
+# Local Runtime Data, Snapshots & Logs (never push site DBs/images)
+backend/data/
+backend/storage/
+backend/logs/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.bak
+
+# Downloaded Offline AI Models (auto-cached locally, >80MB weights)
+backend/models/.paddlex/
+
+# PyInstaller / Desktop Build Artifacts & Installers
+desktop/build/
+desktop/build_protected/
+desktop/dist/
+desktop/dist_latest/
+desktop/dist_installer/
+desktop/EdgeGate-Port-Info.txt
+
+# Flutter / Mobile Build & IDE Caches
+mobile/.dart_tool/
+mobile/.flutter-plugins-dependencies
+mobile/build/
+mobile/android/.gradle/
+mobile/android/local.properties
+resident_app/.dart_tool/
+resident_app/.flutter-plugins-dependencies
+resident_app/build/
+resident_app/android/.gradle/
+resident_app/android/local.properties
+
+# Vendor Internal Docs & Private Ed25519 Signing Tools (keep private; never push to public GitHub)
+privateforCompanyOnly/
+tools/generate_license.py
+tools/Generate-Client-AMC-Key.bat
+
+# OS / Editor Files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/settings.json
