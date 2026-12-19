@@ -1,6 +1,11 @@
-# EdgeGate ANPR — 24×7 Autonomous Gate, Boom Barrier & Resident Alert System
+# EdgeGate ANPR — 24×7 Autonomous Gate, Optional Boom Barrier & Alert System
 
-A self-contained, edge-first **ANPR + 5-Angle Company Windshield Logo + Boom Barrier + Resident Alert** platform engineered for **20–25 km/h vehicle speeds** and **back-to-back traffic**. All camera streams, SQLite WAL lookups, PaddleOCR/ONNX inference, 3-angle image captures, and USB/HTTP relay triggers execute **100% locally** on the client's Edge PC (`192.168.1.x`) and stay awake **24×7** even when monitors sleep or internet drops.
+A self-contained, edge-first **ANPR + 5-Angle Company Windshield Logo + Optional Boom Barrier + Resident Alert** platform engineered for **20–25 km/h vehicle speeds**, **all vehicle classes (2-Wheeler, 3-Wheeler, 4-Wheeler, Heavy)**, and **back-to-back traffic**. All camera streams, SQLite WAL lookups, PaddleOCR/ONNX inference, 3-type image captures (`Main`, `Marked Plate & Status`, `Pure Plate`), and USB/HTTP relay triggers execute **100% locally** on the client's Edge PC (`192.168.1.x`) and stay awake **24×7** even when monitors sleep or internet drops.
+
+> ### Download Compiled Windows Installer Package (`v1.0.0`)
+> Because the compiled runtime includes libraries over GitHub's 100 MB per-file Git limit (`libpaddle.pyd` is 127.8 MB; full bundle is 732 MB), the ready-to-deploy `.exe` installer bundle is published under **GitHub Releases**:
+> - **[Download `EdgeGateANPR-Windows.zip` (323 MB)](https://github.com/itsshahjai75/edgegate-anpr/releases/download/v1.0.0/EdgeGateANPR-Windows.zip)** — extract and double-click **`Setup.bat`** on the client PC (pendrive-safe; `Uninstall.bat` only removes PC installation files).
+> - **[Download `EdgeGate_ANPR_Setup_Guide.pdf`](https://github.com/itsshahjai75/edgegate-anpr/releases/download/v1.0.0/EdgeGate_ANPR_Setup_Guide.pdf)** | **[All Releases](https://github.com/itsshahjai75/edgegate-anpr/releases)**
 
 > **New to EdgeGate or installing on a client site?** Follow the **[Complete DIY Step-by-Step Setup & Parameter Guide (SETUP_GUIDE.md)](SETUP_GUIDE.md)** with live UI screenshots, highlighted parameter tables (what it does, where to get it, how to set it), and FAQ. PDF manuals with all images are available in [`docs/EdgeGate_ANPR_README.pdf`](docs/EdgeGate_ANPR_README.pdf) and [`docs/EdgeGate_ANPR_Setup_Guide.pdf`](docs/EdgeGate_ANPR_Setup_Guide.pdf).
 
@@ -16,13 +21,13 @@ A self-contained, edge-first **ANPR + 5-Angle Company Windshield Logo + Boom Bar
 
 | Layer | Folder | Role |
 | :--- | :--- | :--- |
-| **Edge Backend & AI** | [`backend/`](backend/) | FastAPI, SQLite (WAL mode + auto-migrations), decoupled high-speed RTSP/Webcam ring-buffer capture (`0.08s` ROI polling for 20–25 km/h cars), 3-angle snapshot burst + plate crop, PaddleOCR + 5-angle cosine logo matcher, per-plate back-to-back cooldown, `MOCK`/`USB_RELAY`/`HTTP_RELAY`/`USB_AND_HTTP` relays, 90-day FIFO retention, bulk Excel validation, PDF/Excel reports, hardware-locked Ed25519 AMC licensing, and Cloudflare Tunnel manager |
-| **Web Admin Console** | [`web/`](web/) | React + Vite + Tailwind CSS console served on port `18472` with **Dashboard** (24h KPIs, blinking camera issue alerts, 3-angle photos, color-coded plate borders, Guard Confirm), **Analysis & Reports** (all filters + PDF/Excel export), **Residents & Vehicles** (profiles, mapping, Bulk Excel validation), **Cameras & ROIs** (live setup preview + auto-discovery), **Test Lab**, and **Settings & Health** |
-| **Desktop 24×7 Installer** | [`desktop/`](desktop/) | Windows `.exe` / Inno Setup (`EdgeGate-ANPR-Setup.exe`) + `Install-EdgeGate-Desktop.bat` & `Uninstall-EdgeGate-Desktop.bat`; macOS `.app` / `.dmg` + `Install-EdgeGate-macOS.command` & `Uninstall-EdgeGate-macOS.command`; OS System Settings registration, 24×7 sleep prevention, permanent Shift+Delete wipe, and optional Cython IP binary compilation |
-| **Admin / Guard App** | [`mobile/`](mobile/) | Flutter Material 3 guard & admin console with Local LAN / Remote HTTPS switcher, live proxied CCTV, manual barrier override, and alarms |
+| **Edge Backend & AI** | [`backend/`](backend/) | FastAPI, SQLite (WAL mode + auto-migrations), decoupled vehicle-only ROI capture (2W/3W/4W/Heavy auto-classification), 3-image capture (`Main`, `Marked Plate & Status`, `Pure Plate`), PaddleOCR + 5-angle cosine logo matcher, per-plate back-to-back cooldown, optional boom barrier (`NONE`/`MOCK`/`USB_RELAY`/`HTTP_RELAY`/`USB_AND_HTTP`), 30-day default FIFO retention + filtered/bulk delete, bulk Excel validation, PDF/Excel reports, hardware-locked Ed25519 AMC licensing, and Cloudflare Tunnel manager |
+| **Web Admin Console** | [`web/`](web/) | React + Vite + Tailwind CSS console served on port `18472` with **Dashboard** (24h KPIs, blinking camera issue alerts, `Vehicle Type` / `Owner Name` / `Flat No.` + 3-thumbnail lightbox, color-coded plate borders, Guard Confirm, audio/Windows unverified alarms), **Analysis & Reports** (all filters + single/bulk/filtered delete + PDF/Excel export), **Residents & Vehicles**, **Cameras & ROIs**, **Test Lab**, and **Settings & Health** |
+| **Desktop 24×7 Installer** | [`desktop/`](desktop/) | Unified Windows package (`EdgeGateANPR.exe` + generic **`Setup.bat`** + pendrive-safe **`Uninstall.bat`**); macOS `.app` / `.dmg` scripts; OS System Settings registration, 24×7 sleep prevention, and permanent Shift+Delete wipe of PC files |
+| **Admin / Guard App** | [`mobile/`](mobile/) | Flutter Material 3 guard & admin console with Local LAN / Remote HTTPS switcher, live proxied CCTV, manual barrier override, and high-priority alarms for unverified / pending / reverse events |
 | **Resident User App** | [`resident_app/`](resident_app/) | Dedicated Flutter Resident-only app strictly scoped to the resident's mapped vehicles, showing Check-In / Check-Out logs with photos, plate crops, timestamps, and real-time push alerts |
-| **Vendor Licensing Tool** | [`tools/`](tools/) | **Vendor-only** [`generate_license.py`](tools/generate_license.py) to issue hardware-locked Ed25519 AMC keys (never ship `tools/` to clients) |
-| **Automated QA Gates** | [`qa/`](qa/) | Phase 1–5 verification scripts + [`qa_v2_features.py`](qa/qa_v2_features.py) |
+| **Vendor Licensing Tool** | [`tools/`](tools/) | Build & documentation helpers (`build_docs_pdf.py`; vendor signing key script stays excluded from public git) |
+| **Automated QA Gates** | [`qa/`](qa/) | Phase 1–5 verification scripts + [`qa_v2_features.py`](qa/qa_v2_features.py) (21 integration checks) |
 
 ---
 
@@ -32,22 +37,22 @@ A self-contained, edge-first **ANPR + 5-Angle Company Windshield Logo + Boom Bar
 1. **Windows Build:**
    Run [`desktop/build_windows.bat`](desktop/build_windows.bat):
    - Builds the React Admin UI (`web/dist/`).
-   - Runs [`desktop/compile_ip.py`](desktop/compile_ip.py) (compiles `backend/app/services/*` and `backend/app/routers/*` to native `.pyd` binaries if a C compiler is available, hiding Python source code).
-   - Packages `desktop/dist/EdgeGateANPR/EdgeGateANPR.exe` + `_internal/` + `Install-EdgeGate-Desktop.bat` + `Uninstall-EdgeGate-Desktop.bat`.
-   - If Inno Setup (`iscc`) is installed, also builds `desktop/dist_installer/EdgeGate-ANPR-Setup.exe`.
+   - Runs [`desktop/compile_ip.py`](desktop/compile_ip.py) (compiles `backend/app/services/*` and `backend/app/routers/*` to native `.pyd` binaries if a C compiler is available).
+   - Packages the single clean client folder `desktop/dist/EdgeGateANPR/` (`EdgeGateANPR.exe` + `_internal/` + **`Setup.bat`** + **`Uninstall.bat`**).
+   - If Inno Setup (`iscc`) is installed, also builds `desktop/dist_installer/Setup.exe`.
 2. **macOS Build:**
    Run [`desktop/build_mac.sh`](desktop/build_mac.sh) on macOS to produce `desktop/dist_installer/EdgeGate-ANPR-macOS.dmg` containing `EdgeGateANPR.app`, `Install-EdgeGate-macOS.command`, and `Uninstall-EdgeGate-macOS.command`.
 
 > [!IMPORTANT]
-> **Protect Your IP & AMC:** Ship **only** `EdgeGate-ANPR-Setup.exe` (or the `desktop/dist/EdgeGateANPR/` folder / `.dmg`) to the client PC. **Never** copy `tools/generate_license.py`, raw `.py` source folders, or `qa/` onto the client system.
+> **Protect Your IP & AMC:** Ship **only** `EdgeGateANPR-Windows.zip` (or the `desktop/dist/EdgeGateANPR/` folder) to the client PC. **Never** copy `tools/generate_license.py`, raw `.py` source folders, or `qa/` onto the client system.
 
 ---
 
 ### Step B — Install on the Client Gate PC (Zero-CLI)
 
 #### On Windows (Client PC)
-- **Option 1 (Recommended — Setup Wizard EXE):** Double-click **`EdgeGate-ANPR-Setup.exe`** and complete the installer.
-- **Option 2 (Folder Installer):** Copy the `EdgeGateANPR` folder to the client PC and double-click **`Install-EdgeGate-Desktop.bat`**.
+- **Option 1 (Download Release ZIP):** Extract `EdgeGateANPR-Windows.zip`, open `EdgeGateANPR/`, and double-click **`Setup.bat`**.
+- **Option 2 (Pendrive Folder Installer):** Copy `desktop/dist/EdgeGateANPR/` onto a pendrive and double-click **`Setup.bat`** (eject pendrive safely after setup completes). **`Uninstall.bat`** uninstalls only from the PC and never deletes pendrive files.
 - **What happens automatically:**
   1. Installs into `%LOCALAPPDATA%\Programs\EdgeGateANPR`.
   2. Registers **EdgeGate ANPR & Boom Barrier** in **Windows Settings → Apps → Installed apps** (so it appears natively in System Settings).
