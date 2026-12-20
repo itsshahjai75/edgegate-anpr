@@ -9,13 +9,14 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import BASE_DIR, LOGS_DIR, ensure_directories, get_lan_ip, settings
-from app.database import Base, engine, ensure_schema_migrations
+from app.database import Base, SessionLocal, engine, ensure_schema_migrations
+from app.models import AuditLog
 from app.routers import (
     analysis,
     auth,
@@ -25,6 +26,7 @@ from app.routers import (
     companies,
     health,
     license as license_router,
+    logs as logs_router,
     resident_app,
     residents,
     scans,
@@ -121,9 +123,32 @@ app.include_router(scans.router)
 app.include_router(analysis.router)
 app.include_router(test_lab.router)
 app.include_router(settings_router.router)
+app.include_router(logs_router.router)
 app.include_router(license_router.router)
 app.include_router(tunnel.router)
 app.include_router(ws.router)
+
+
+@app.exception_handler(Exception)
+async def global_unexpected_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Catch unexpected server faults cleanly, log them to trace/audit logs, and return human-readable JSON."""
+    msg = f"Unexpected error processing {request.method} {request.url.path}: {exc}"
+    trace_logger.log("SYSTEM_ERROR", msg, level="ERROR")
+    try:
+        with SessionLocal() as db:
+            db.add(AuditLog(username="SYSTEM", action="SYSTEM_ERROR", details=msg[:500]))
+            db.commit()
+    except Exception:
+        pass
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": (
+                "An unexpected error occurred on the local server. "
+                "The incident was logged cleanly in System Logs; please retry or check your input."
+            )
+        },
+    )
 
 WEB_DIST_DIR = resolve_web_dist_dir()
 if WEB_DIST_DIR is not None:

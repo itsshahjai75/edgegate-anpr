@@ -273,9 +273,10 @@ def run_all() -> None:
         ws = wb.active
         ws.append(["Plate Number", "Member Name", "Flat Number", "Mobile Number", "Email", "Vehicle Type"])
         ws.append(["KA01MN4321", "Suresh Raina", "C-501", "9876501234", "suresh@example.com", "Car"])
+        ws.append(["22BH1234AA", "", "D-404", "", "", "Car"])  # Optional Name/Mobile -> valid!
         ws.append(["MH12AB1234", "Duplicate Plate", "A-101", "9876543210", "", "Car"])
         ws.append(["BAD@@12", "Wrong Syntax", "C-502", "9876509999", "", "Car"])
-        ws.append(["GJ05XY1111", "", "C-503", "", "", "Bike"])
+        ws.append(["GJ05XY1111", "Missing Flat Member", "", "", "", "Bike"])
         buf = io.BytesIO()
         wb.save(buf)
         buf.seek(0)
@@ -287,11 +288,28 @@ def run_all() -> None:
         )
         assert up.status_code == 200, up.text
         bdata = up.json()
-        assert bdata["imported_count"] == 1, bdata
+        assert bdata["imported_count"] == 2, bdata
         assert bdata["duplicate_count"] == 1, bdata
+        assert bdata["pending_duplicate_count"] == 1, bdata
         assert bdata["invalid_syntax_count"] == 1, bdata
         assert bdata["missing_fields_count"] == 1, bdata
         assert bdata["unresolved_count"] == 3, bdata
+
+        # Resolve duplicates via explicit choice (skip)
+        dup_skip = client.post(
+            f"/api/vehicles/bulk/batches/{bdata['id']}/resolve-duplicates",
+            headers=admin_hdr,
+            json={"action": "skip"},
+        )
+        assert dup_skip.status_code == 200 and dup_skip.json()["pending_duplicate_count"] == 0, dup_skip.text
+
+        # Unsupported file upload returns friendly 400 (never 500)
+        bad_file = client.post(
+            "/api/vehicles/bulk/upload",
+            headers=admin_hdr,
+            files={"file": ("bad.pdf", b"%PDF-1.4", "application/pdf")},
+        )
+        assert bad_file.status_code == 400 and "Excel (.xlsx) or CSV" in bad_file.json()["detail"], bad_file.text
 
         # Fix the invalid syntax row inline -> promotes to member!
         bad_item = next(i for i in bdata["items"] if i["validation_status"] == "INVALID_SYNTAX")
@@ -524,7 +542,75 @@ def run_all() -> None:
         assert desktop_launcher._is_safe_system_install_dir(Path(r"E:\Pendrive\EdgeGateANPR")) is False
         assert desktop_launcher._is_safe_system_install_dir(Path(r"C:\Temp\Setup")) is False
 
-        print("ALL 21 V2 INTEGRATION CHECKS PASSED!")
+        # 22. Quick CSV / Text Paste Upload + Partial Import + Duplicate Replace
+        txt_up = client.post(
+            "/api/vehicles/bulk/text-upload",
+            headers=admin_hdr,
+            json={
+                "text": "gj013ab1234 a-101,\ngj02cd2345 b-101,\nMH12AB1234 Z-999,\nbad@@line",
+                "column_order": "auto",
+                "duplicate_action": "ask",
+            },
+        )
+        assert txt_up.status_code == 200, txt_up.text
+        tdata = txt_up.json()
+        assert tdata["imported_count"] == 2, tdata
+        assert tdata["pending_duplicate_count"] == 1, tdata
+        assert tdata["unresolved_count"] >= 2, tdata
+
+        dup_rep = client.post(
+            f"/api/vehicles/bulk/batches/{tdata['id']}/resolve-duplicates",
+            headers=admin_hdr,
+            json={"action": "replace"},
+        )
+        assert dup_rep.status_code == 200 and dup_rep.json()["pending_duplicate_count"] == 0, dup_rep.text
+
+        # 23. Optional Vehicle & Resident Fields (No DB app_username collision)
+        v_opt = client.post(
+            "/api/vehicles",
+            headers=admin_hdr,
+            json={"plate_number": "GJ013OPT99", "flat_number": "E-505"},
+        )
+        assert v_opt.status_code == 201, v_opt.text
+        r_opt1 = client.post(
+            "/api/residents",
+            headers=admin_hdr,
+            json={"name": "Optional Member 1", "plate_number": "GJ01OPT01"},
+        )
+        assert r_opt1.status_code == 201, r_opt1.text
+        r_opt2 = client.post(
+            "/api/residents",
+            headers=admin_hdr,
+            json={"name": "Shared Mobile Member", "plate_number": "GJ01OPT02", "mobile_number": "9811223344"},
+        )
+        assert r_opt2.status_code == 201, r_opt2.text
+
+        # 24. Unified System Logs + Dynamic Low-Accuracy Action & Barrier Hold Seconds
+        logs_res = client.get("/api/logs/system", headers=admin_hdr, params={"limit": 50})
+        assert logs_res.status_code == 200 and logs_res.json()["total"] >= 1, logs_res.text
+
+        s_low = client.put(
+            "/api/settings",
+            headers=admin_hdr,
+            json={
+                "auto_open_threshold": 0.10,
+                "barrier_hold_seconds": 12.0,
+                "low_accuracy_action": "AUTO_OPEN",
+            },
+        )
+        assert s_low.status_code == 200 and s_low.json()["barrier_hold_seconds"] == 12.0
+        assert s_low.json()["low_accuracy_action"] == "AUTO_OPEN"
+        client.put(
+            "/api/settings",
+            headers=admin_hdr,
+            json={
+                "auto_open_threshold": 0.50,
+                "barrier_hold_seconds": 6.0,
+                "low_accuracy_action": "WAIT_GUARD_REMOTE",
+            },
+        )
+
+        print("ALL 24 V2/V3 INTEGRATION CHECKS PASSED!")
 
 
 if __name__ == "__main__":

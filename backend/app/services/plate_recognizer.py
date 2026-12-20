@@ -214,9 +214,13 @@ class PlateRecognizer:
     def _run_paddle_ocr(self, crop_bgr: np.ndarray) -> list[tuple[str, float, Optional[list[int]]]]:
         ch, cw = crop_bgr.shape[:2]
         prepared, scale, pad = self._prepare_ocr_crop_with_meta(crop_bgr)
-        results = self._ocr_executor.submit(self._predict_on_worker, prepared).result(
-            timeout=60
-        )
+        try:
+            results = self._ocr_executor.submit(self._predict_on_worker, prepared).result(
+                timeout=30
+            )
+        except Exception as exc:
+            logger.warning("PaddleOCR worker timeout/error recovered cleanly: %s", exc or type(exc).__name__)
+            return []
         lines: list[tuple[str, float, Optional[list[int]]]] = []
         if not results:
             return lines

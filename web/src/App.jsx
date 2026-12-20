@@ -10,6 +10,7 @@ import {
   LogOut,
   PauseCircle,
   PlayCircle,
+  ScrollText,
   Settings,
   Shield,
   Volume2,
@@ -28,6 +29,7 @@ import CamerasPage from './pages/CamerasPage';
 import CompaniesPage from './pages/CompaniesPage';
 import DashboardPage from './pages/DashboardPage';
 import LoginPage from './pages/LoginPage';
+import LogsPage from './pages/LogsPage';
 import SettingsPage from './pages/SettingsPage';
 import SetupWizard from './pages/SetupWizard';
 import TestLabPage from './pages/TestLabPage';
@@ -40,6 +42,7 @@ const NAV_ITEMS = [
   { id: 'companies', label: 'Company Logos', icon: Building2 },
   { id: 'cameras', label: 'Cameras & ROIs', icon: Camera },
   { id: 'testlab', label: 'Test Lab', icon: FlaskConical },
+  { id: 'logs', label: 'System Logs', icon: ScrollText },
   { id: 'settings', label: 'Settings & Health', icon: Settings },
 ];
 
@@ -453,6 +456,7 @@ export default function App() {
         {activeTab === 'companies' && <CompaniesPage />}
         {activeTab === 'cameras' && <CamerasPage serviceStatus={serviceStatus} />}
         {activeTab === 'testlab' && <TestLabPage />}
+        {activeTab === 'logs' && <LogsPage />}
         {activeTab === 'settings' && (
           <SettingsPage
             wsConnected={wsConnected}

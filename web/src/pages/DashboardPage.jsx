@@ -12,6 +12,7 @@ import {
   PauseCircle,
   PlayCircle,
   RefreshCw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   ShieldX,
@@ -20,6 +21,7 @@ import {
 } from 'lucide-react';
 import api, { buildMediaUrl } from '../api/client';
 import MapResidentModal from '../components/MapResidentModal';
+import PaginationBar from '../components/PaginationBar';
 import PlateHistoryModal, { getAccuracyBorderClass } from '../components/PlateHistoryModal';
 import ScanImageLightbox from '../components/ScanImageLightbox';
 import StatusBadge from '../components/StatusBadge';
@@ -39,6 +41,13 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
   const [scans, setScans] = useState([]);
   const [scanFilter, setScanFilter] = useState('all'); // all | verified | unverified | pending
   const [vehicleFilter, setVehicleFilter] = useState('all'); // all | 2-Wheeler | 3-Wheeler | 4-Wheeler | Heavy Vehicle
+  const [searchQuery, setSearchQuery] = useState('');
+  const [dateFilter, setDateFilter] = useState('');
+  const [timeFrom, setTimeFrom] = useState('');
+  const [timeTo, setTimeTo] = useState('');
+  const [sortOrder, setSortOrder] = useState('recent'); // recent | oldest
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(15);
   const [showOverlay, setShowOverlay] = useState(true);
   const [busyBarrierId, setBusyBarrierId] = useState(null);
   const [togglingCamId, setTogglingCamId] = useState(null);
@@ -53,7 +62,7 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
     try {
       const [camRes, scanRes, statusRes] = await Promise.all([
         api.get('/api/cameras'),
-        api.get('/api/scans?hours=24&limit=100'),
+        api.get('/api/scans?hours=24&limit=250'),
         api.get('/api/cameras/status/all').catch(() => ({ data: [] })),
       ]);
       setCameras(camRes.data);
@@ -163,14 +172,47 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
   }, [scans]);
 
   const filteredScans = useMemo(() => {
-    return scans.filter((s) => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = scans.filter((s) => {
       if (scanFilter === 'verified' && !s.is_verified) return false;
       if (scanFilter === 'unverified' && s.is_verified) return false;
       if (scanFilter === 'pending' && s.scan_status !== 'PENDING_GUARD_CONFIRM') return false;
       if (vehicleFilter !== 'all' && (s.vehicle_type || 'Unknown') !== vehicleFilter) return false;
+      if (q) {
+        const hay = `${s.detected_text || ''} ${s.member_name || ''} ${s.flat_number || ''} ${s.camera_name || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      if (dateFilter || timeFrom || timeTo) {
+        const d = new Date(s.timestamp);
+        if (!Number.isNaN(d.getTime())) {
+          const yyyy = d.getFullYear();
+          const mm = String(d.getMonth() + 1).padStart(2, '0');
+          const dd = String(d.getDate()).padStart(2, '0');
+          const localDate = `${yyyy}-${mm}-${dd}`;
+          if (dateFilter && localDate !== dateFilter) return false;
+          const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+          if (timeFrom && hhmm < timeFrom) return false;
+          if (timeTo && hhmm > timeTo) return false;
+        }
+      }
       return true;
     });
-  }, [scans, scanFilter, vehicleFilter]);
+    list.sort((a, b) => {
+      const ta = new Date(a.timestamp).getTime() || 0;
+      const tb = new Date(b.timestamp).getTime() || 0;
+      return sortOrder === 'oldest' ? ta - tb : tb - ta;
+    });
+    return list;
+  }, [scans, scanFilter, vehicleFilter, searchQuery, dateFilter, timeFrom, timeTo, sortOrder]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [scanFilter, vehicleFilter, searchQuery, dateFilter, timeFrom, timeTo, sortOrder]);
+
+  const pagedScans = useMemo(() => {
+    const start = (page - 1) * pageSize;
+    return filteredScans.slice(start, start + pageSize);
+  }, [filteredScans, page, pageSize]);
 
   return (
     <div className="space-y-6">
@@ -339,12 +381,12 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                       {cam.is_active ? (
                         <>
                           <PauseCircle className="h-3.5 w-3.5" />
-                          Pause
+                          Stop Scan
                         </>
                       ) : (
                         <>
                           <PlayCircle className="h-3.5 w-3.5" />
-                          Enable
+                          Start Scan
                         </>
                       )}
                     </button>
@@ -408,71 +450,130 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
 
       {/* Recent Detections Table (Main + Marked + Pure Plate Thumbnails + Owner & Flat Columns) */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/90 overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h3 className="text-sm font-semibold text-white">Recent Detections (Last 24h · 3-Image Evidence)</h3>
-            <p className="text-[11px] text-slate-400">
-              Click any plate number for rolling history, or click any of the 3 thumbnails (Main · Marked · Pure Plate) to inspect full size
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={vehicleFilter}
-              onChange={(e) => setVehicleFilter(e.target.value)}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200"
-            >
-              <option value="all">All Vehicle Types (2W/3W/4W)</option>
-              <option value="2-Wheeler">2-Wheeler (Bike/Scooter)</option>
-              <option value="3-Wheeler">3-Wheeler (Auto)</option>
-              <option value="4-Wheeler">4-Wheeler (Car/SUV)</option>
-              <option value="Heavy Vehicle">Heavy Vehicle (Truck/Bus)</option>
-            </select>
-            {[
-              { id: 'all', label: `All (${stats24h.total})` },
-              { id: 'verified', label: `Verified (${stats24h.verified})` },
-              { id: 'unverified', label: `Unverified (${stats24h.unverified})` },
-              { id: 'pending', label: `Guard Confirm (${stats24h.pending})` },
-            ].map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setScanFilter(tab.id)}
-                className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
-                  scanFilter === tab.id
-                    ? 'bg-emerald-500 text-slate-950'
-                    : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                }`}
+        <div className="px-5 py-3.5 border-b border-slate-800 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-white">Recent Detections (Last 24h · 3-Image Evidence)</h3>
+              <p className="text-[11px] text-slate-400">
+                Full Date &amp; Time logged per vehicle · Click any plate for history or click thumbnails (Main · Marked · Plate)
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={vehicleFilter}
+                onChange={(e) => setVehicleFilter(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200"
               >
-                {tab.label}
+                <option value="all">All Vehicle Types (2W/3W/4W)</option>
+                <option value="2-Wheeler">2-Wheeler (Bike/Scooter)</option>
+                <option value="3-Wheeler">3-Wheeler (Auto)</option>
+                <option value="4-Wheeler">4-Wheeler (Car/SUV)</option>
+                <option value="Heavy Vehicle">Heavy Vehicle (Truck/Bus)</option>
+              </select>
+              {[
+                { id: 'all', label: `All (${stats24h.total})` },
+                { id: 'verified', label: `Verified (${stats24h.verified})` },
+                { id: 'unverified', label: `Unverified (${stats24h.unverified})` },
+                { id: 'pending', label: `Guard Confirm (${stats24h.pending})` },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setScanFilter(tab.id)}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                    scanFilter === tab.id
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <div className="relative flex-1 min-w-[200px]">
+              <Search className="h-3.5 w-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Filter by plate, owner, flat, camera..."
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 pl-8 pr-2.5 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+            <input
+              type="date"
+              value={dateFilter}
+              onChange={(e) => setDateFilter(e.target.value)}
+              title="Filter by specific date"
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+            />
+            <input
+              type="time"
+              value={timeFrom}
+              onChange={(e) => setTimeFrom(e.target.value)}
+              title="From time"
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
+            />
+            <span className="text-[11px] text-slate-500">to</span>
+            <input
+              type="time"
+              value={timeTo}
+              onChange={(e) => setTimeTo(e.target.value)}
+              title="To time"
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
+            />
+            <select
+              value={sortOrder}
+              onChange={(e) => setSortOrder(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+            >
+              <option value="recent">Sort: Newest First</option>
+              <option value="oldest">Sort: Oldest First</option>
+            </select>
+            {(searchQuery || dateFilter || timeFrom || timeTo) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setDateFilter('');
+                  setTimeFrom('');
+                  setTimeTo('');
+                }}
+                className="text-xs text-slate-400 hover:text-white underline px-1"
+              >
+                Clear
               </button>
-            ))}
+            )}
           </div>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-950/80 text-[11px] uppercase text-slate-400 border-b border-slate-800">
+        <div className="max-h-[65vh] overflow-auto">
+          <table className="w-full min-w-[1180px] text-left text-xs">
+            <thead className="sticky top-0 z-10 bg-slate-950 text-[11px] uppercase text-slate-400 border-b border-slate-800">
               <tr>
-                <th className="px-4 py-3">Timestamp</th>
-                <th className="px-4 py-3">License Plate</th>
-                <th className="px-4 py-3">Vehicle Type</th>
-                <th className="px-4 py-3">Owner Name</th>
-                <th className="px-4 py-3">Flat No.</th>
-                <th className="px-4 py-3">Status &amp; Action</th>
-                <th className="px-4 py-3">Camera / Gate</th>
-                <th className="px-4 py-3">Confidence</th>
-                <th className="px-4 py-3">Images (Main · Marked · Plate)</th>
+                <th className="px-4 py-3 whitespace-nowrap">Date &amp; Time</th>
+                <th className="px-4 py-3 whitespace-nowrap">License Plate</th>
+                <th className="px-4 py-3 whitespace-nowrap">Vehicle Type</th>
+                <th className="px-4 py-3 whitespace-nowrap">Owner Name</th>
+                <th className="px-4 py-3 whitespace-nowrap">Flat No.</th>
+                <th className="px-4 py-3 whitespace-nowrap">Status &amp; Action</th>
+                <th className="px-4 py-3 whitespace-nowrap">Camera / Gate</th>
+                <th className="px-4 py-3 whitespace-nowrap">Confidence</th>
+                <th className="px-4 py-3 whitespace-nowrap">Images (Main · Marked · Plate)</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800">
-              {filteredScans.length === 0 ? (
+              {pagedScans.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="p-8 text-center text-sm text-slate-500">
                     No scan events match this filter in the last 24 hours.
                   </td>
                 </tr>
               ) : (
-                filteredScans.map((scan) => {
+                pagedScans.map((scan) => {
                   const pct = Math.round((scan.confidence || 0) * 100);
                   const isExit = scan.camera_type === 'EXIT';
                   const isPendingConfirm = scan.scan_status === 'PENDING_GUARD_CONFIRM';
@@ -481,14 +582,34 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                       ? scan.snapshot_urls
                       : [scan.snapshot_url, scan.snapshot_url, scan.plate_crop_url || scan.snapshot_url].filter(Boolean);
                   const thumbLabels = ['Main', 'Marked', 'Plate'];
+                  const tsObj = new Date(scan.timestamp);
+                  const tsValid = !Number.isNaN(tsObj.getTime());
 
                   return (
                     <tr
                       key={scan.id}
                       className={isPendingConfirm ? 'bg-amber-500/10' : 'hover:bg-slate-800/35'}
                     >
-                      <td className="px-4 py-3 whitespace-nowrap text-slate-300">
-                        <div>{new Date(scan.timestamp).toLocaleString()}</div>
+                      <td className="px-4 py-3 whitespace-nowrap text-slate-200">
+                        <div className="font-semibold text-white">
+                          {tsValid
+                            ? tsObj.toLocaleDateString(undefined, {
+                                year: 'numeric',
+                                month: 'short',
+                                day: '2-digit',
+                              })
+                            : '—'}
+                        </div>
+                        <div className="font-mono text-[11px] text-emerald-300">
+                          {tsValid
+                            ? tsObj.toLocaleTimeString(undefined, {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                second: '2-digit',
+                                hour12: true,
+                              })
+                            : '—'}
+                        </div>
                         <span className="inline-flex items-center gap-1 text-[10px] text-sky-400 mt-0.5">
                           <Clock className="h-3 w-3" />
                           {scan.response_time_ms ? `${(scan.response_time_ms / 1000).toFixed(2)}s` : '-'}
@@ -608,22 +729,22 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                         </span>
                       </td>
 
-                      <td className="px-4 py-3">
-                        <div className="flex items-center gap-1.5 shrink-0">
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <div className="flex items-center gap-2 shrink-0">
                           {rawUrls.slice(0, 3).map((u, idx) => (
                             <button
                               key={idx}
                               type="button"
                               onClick={() => setLightboxState({ scan, index: idx })}
                               title={`Click to preview: ${thumbLabels[idx] || `Image ${idx + 1}`}`}
-                              className="group relative rounded-md overflow-hidden border border-slate-700 hover:border-emerald-400 focus:outline-none"
+                              className="group relative shrink-0 rounded-md overflow-hidden border border-slate-700 hover:border-emerald-400 bg-slate-950 focus:outline-none"
                             >
                               <img
                                 src={buildMediaUrl(u)}
                                 alt={thumbLabels[idx] || `Img ${idx + 1}`}
-                                className="h-10 w-14 object-cover"
+                                className="h-14 w-20 min-w-[80px] object-contain bg-slate-950"
                               />
-                              <span className="absolute bottom-0 inset-x-0 bg-slate-950/75 text-[8px] font-semibold text-slate-200 text-center leading-tight">
+                              <span className="absolute bottom-0 inset-x-0 bg-slate-950/85 text-[9px] font-semibold text-slate-200 text-center leading-tight py-0.5">
                                 {thumbLabels[idx]}
                               </span>
                             </button>
@@ -637,6 +758,19 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
             </tbody>
           </table>
         </div>
+
+        <PaginationBar
+          page={page}
+          pageSize={pageSize}
+          total={filteredScans.length}
+          onPageChange={setPage}
+          onPageSizeChange={(sz) => {
+            setPageSize(sz);
+            setPage(1);
+          }}
+          pageSizeOptions={[10, 15, 25, 50, 100]}
+          itemLabel="detections"
+        />
       </div>
 
       <ScanImageLightbox

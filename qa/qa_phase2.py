@@ -323,6 +323,7 @@ def main() -> int:
             headers=qa.auth_headers(),
             json={
                 "plate_number": expected_plate,
+                "flat_number": "B-202",
                 "owner_name": "Authorized Fleet Driver",
                 "company_name": "Acme Fleet",
                 "vehicle_type": "SUV",

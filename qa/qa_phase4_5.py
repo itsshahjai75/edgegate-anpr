@@ -243,7 +243,7 @@ def main() -> int:
             v_json = client.post(
                 "/api/vehicles",
                 headers=headers,
-                json={"plate_number": "DL01CA9999", "owner_name": "Mobile Test"},
+                json={"plate_number": "DL01CA9999", "flat_number": "M-404", "owner_name": "Mobile Test"},
             ).json()
             assert {"id", "plate_number", "owner_name", "is_active"}.issubset(v_json.keys())
 

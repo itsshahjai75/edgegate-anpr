@@ -16,6 +16,7 @@ from app.schemas import (
     ResidentOut,
     ResidentUpdate,
     VehicleOut,
+    normalize_plate_text,
     validate_plate_syntax,
 )
 from app.security import get_current_user, hash_password
@@ -36,26 +37,50 @@ def _require_admin(user: User) -> None:
         )
 
 
+def _pick_unique_app_username(db: Session, base: str, exclude_res_id: Optional[int] = None) -> str:
+    clean = "".join(ch for ch in (base or "").strip() if ch.isalnum() or ch in ("_", "-", ".")) or "resident"
+    cand = clean
+    idx = 1
+    while True:
+        res_q = db.query(ResidentProfile).filter(ResidentProfile.app_username == cand)
+        if exclude_res_id is not None:
+            res_q = res_q.filter(ResidentProfile.id != exclude_res_id)
+        usr_q = db.query(User).filter(User.username == cand)
+        if exclude_res_id is not None:
+            usr_q = usr_q.filter(User.resident_id != exclude_res_id)
+        if not res_q.first() and not usr_q.first():
+            return cand
+        idx += 1
+        cand = f"{clean}_{idx}"
+
+
 def _sync_resident_user_account(
     db: Session,
     resident: ResidentProfile,
     app_username: Optional[str],
     app_password: Optional[str],
 ) -> None:
-    desired_username = (app_username or "").strip() or resident.app_username or resident.mobile_number.strip()
-    if not app_password and not app_username:
+    explicit_username = (app_username or "").strip()
+    desired_username = explicit_username or resident.app_username or (resident.mobile_number or "").strip()
+    if not app_password and not explicit_username and not desired_username:
         return
     if not desired_username:
-        return
+        desired_username = _pick_unique_app_username(
+            db, resident.flat_number or f"res{resident.id}", exclude_res_id=resident.id
+        )
 
     existing_user = db.query(User).filter(User.resident_id == resident.id).first()
     if existing_user is None:
         conflict = db.query(User).filter(User.username == desired_username).first()
-        if conflict:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"App login username '{desired_username}' is already taken",
-            )
+        if conflict or db.query(ResidentProfile).filter(
+            ResidentProfile.app_username == desired_username, ResidentProfile.id != resident.id
+        ).first():
+            if explicit_username:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"App login username '{desired_username}' is already taken",
+                )
+            desired_username = _pick_unique_app_username(db, desired_username, exclude_res_id=resident.id)
         pwd = app_password or "123456"
         user = User(
             username=desired_username,
@@ -74,10 +99,12 @@ def _sync_resident_user_account(
                 .first()
             )
             if conflict:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=f"App login username '{desired_username}' is already taken",
-                )
+                if explicit_username:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"App login username '{desired_username}' is already taken",
+                    )
+                desired_username = _pick_unique_app_username(db, desired_username, exclude_res_id=resident.id)
             existing_user.username = desired_username
             resident.app_username = desired_username
         if app_password:
@@ -117,10 +144,14 @@ def create_resident(
     db: Session = Depends(get_db),
 ) -> ResidentOut:
     _require_admin(current_user)
+    norm_plate = normalize_plate_text(payload.plate_number or "") if payload.plate_number else ""
+    flat_val = (payload.flat_number or "").strip() or norm_plate or "N/A"
+    mobile_val = (payload.mobile_number or "").strip()
+
     resident = ResidentProfile(
         name=payload.name.strip(),
-        flat_number=payload.flat_number.strip(),
-        mobile_number=payload.mobile_number.strip(),
+        flat_number=flat_val,
+        mobile_number=mobile_val,
         email=(payload.email or "").strip() or None,
         is_active=payload.is_active,
         notes=payload.notes,
@@ -128,10 +159,48 @@ def create_resident(
     db.add(resident)
     db.flush()
 
-    # Automatically provision Resident App credentials if username or password given (or default mobile+1234)
-    app_user = (payload.app_username or "").strip() or payload.mobile_number.strip()
-    app_pwd = payload.app_password or "1234"
-    _sync_resident_user_account(db, resident, app_user, app_pwd)
+    base_login = (payload.app_username or "").strip() or mobile_val or norm_plate or f"{flat_val}_{resident.id}"
+    uniq_login = _pick_unique_app_username(db, base_login, exclude_res_id=resident.id) if not payload.app_username else base_login
+    _sync_resident_user_account(db, resident, uniq_login if payload.app_username else None, payload.app_password or "1234")
+    if not resident.app_username:
+        resident.app_username = uniq_login
+        db.add(
+            User(
+                username=uniq_login,
+                hashed_password=hash_password(payload.app_password or "1234"),
+                role="resident",
+                resident_id=resident.id,
+                is_active=resident.is_active,
+            )
+        )
+
+    if norm_plate and len(norm_plate) >= 2:
+        existing_veh = db.query(Vehicle).filter(Vehicle.plate_number == norm_plate).first()
+        syntax_ok, _, _ = validate_plate_syntax(norm_plate)
+        if existing_veh:
+            existing_veh.resident_id = resident.id
+            existing_veh.owner_name = resident.name
+            existing_veh.flat_number = resident.flat_number
+            existing_veh.mobile_number = resident.mobile_number or None
+            existing_veh.email = resident.email
+            existing_veh.vehicle_type = payload.vehicle_type or existing_veh.vehicle_type
+            existing_veh.is_member = True
+            existing_veh.is_active = True
+        else:
+            db.add(
+                Vehicle(
+                    plate_number=norm_plate,
+                    owner_name=resident.name,
+                    resident_id=resident.id,
+                    flat_number=resident.flat_number,
+                    mobile_number=resident.mobile_number or None,
+                    email=resident.email,
+                    vehicle_type=payload.vehicle_type or "4-Wheeler",
+                    is_member=True,
+                    is_active=True,
+                    plate_syntax_valid=syntax_ok,
+                )
+            )
 
     db.commit()
     db.refresh(resident)
@@ -208,26 +277,42 @@ def map_plate_to_resident(
         if not resident:
             raise HTTPException(status_code=404, detail="Selected resident not found")
     else:
-        if not (payload.name and payload.flat_number and payload.mobile_number):
+        if not (payload.name and payload.name.strip()):
             raise HTTPException(
                 status_code=400,
-                detail="Select an existing resident OR enter Name, Flat Number, and Mobile Number",
+                detail="Select an existing resident OR enter Resident Name",
             )
+        norm_p = normalize_plate_text(payload.plate_number)
+        flat_val = (payload.flat_number or "").strip() or norm_p or "N/A"
+        mobile_val = (payload.mobile_number or "").strip()
         resident = ResidentProfile(
             name=payload.name.strip(),
-            flat_number=payload.flat_number.strip(),
-            mobile_number=payload.mobile_number.strip(),
+            flat_number=flat_val,
+            mobile_number=mobile_val,
             email=(payload.email or "").strip() or None,
             is_active=True,
         )
         db.add(resident)
         db.flush()
+        base_user = (payload.app_username or "").strip() or mobile_val or norm_p
+        uniq_user = _pick_unique_app_username(db, base_user, exclude_res_id=resident.id) if not payload.app_username else base_user
         _sync_resident_user_account(
             db,
             resident,
-            (payload.app_username or "").strip() or resident.mobile_number,
+            uniq_user if payload.app_username else None,
             payload.app_password or "1234",
         )
+        if not resident.app_username:
+            resident.app_username = uniq_user
+            db.add(
+                User(
+                    username=uniq_user,
+                    hashed_password=hash_password(payload.app_password or "1234"),
+                    role="resident",
+                    resident_id=resident.id,
+                    is_active=True,
+                )
+            )
 
     syntax_ok, norm_plate, _ = validate_plate_syntax(payload.plate_number)
     vehicle = db.query(Vehicle).filter(Vehicle.plate_number == payload.plate_number).first()

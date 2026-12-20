@@ -34,6 +34,8 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
     camera_check_interval_minutes: 15,
     auto_open_threshold: 0.50,
     guard_confirm_threshold: 0.0,
+    barrier_hold_seconds: 6.0,
+    low_accuracy_action: 'WAIT_GUARD_REMOTE',
     reverse_logging_enabled: true,
     vehicle_only_mode: true,
     retention_days: 30,
@@ -112,8 +114,10 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
         ...settings,
         default_cooldown_seconds: Number(settings.default_cooldown_seconds) || 5,
         camera_check_interval_minutes: Number(settings.camera_check_interval_minutes) || 15,
-        auto_open_threshold: Math.max(0.1, Math.min(1.0, Number(settings.auto_open_threshold ?? 0.5))),
+        auto_open_threshold: Math.max(0.0, Math.min(1.0, Number(settings.auto_open_threshold ?? 0.5))),
         guard_confirm_threshold: Math.max(0.0, Math.min(0.95, Number(settings.guard_confirm_threshold ?? 0.0))),
+        barrier_hold_seconds: Math.max(1.0, Math.min(120.0, Number(settings.barrier_hold_seconds ?? 6.0))),
+        low_accuracy_action: settings.low_accuracy_action || 'WAIT_GUARD_REMOTE',
         retention_days: Math.max(1, Math.min(365, Number(settings.retention_days ?? 30))),
       });
       setSettings(res.data);
@@ -330,23 +334,23 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
           <div className="grid grid-cols-2 gap-3 rounded-xl border border-slate-800 bg-slate-950/70 p-3">
             <div>
               <label className="block text-xs text-slate-300 mb-1">
-                Auto-Open Gate Accuracy (%)
+                Auto-Open Gate Accuracy (0–100%)
               </label>
               <input
                 type="number"
-                min={10}
+                min={0}
                 max={100}
-                value={Math.round((Number(settings.auto_open_threshold ?? 0.5) || 0.5) * 100)}
+                value={Math.round(Number(settings.auto_open_threshold ?? 0.5) * 100)}
                 onChange={(e) =>
                   setSettings({
                     ...settings,
-                    auto_open_threshold: Math.max(0.1, Math.min(1.0, Number(e.target.value) / 100)),
+                    auto_open_threshold: Math.max(0.0, Math.min(1.0, (Number(e.target.value) || 0) / 100)),
                   })
                 }
                 className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
               />
               <p className="text-[10px] text-emerald-300 mt-1">
-                Default 50%: &ge; threshold auto-opens barrier
+                Set e.g. 10%, 50%, or 80%: &ge; threshold auto-opens barrier
               </p>
             </div>
             <div>
@@ -361,13 +365,53 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
                 onChange={(e) =>
                   setSettings({
                     ...settings,
-                    guard_confirm_threshold: Math.max(0.0, Math.min(0.95, Number(e.target.value) / 100)),
+                    guard_confirm_threshold: Math.max(0.0, Math.min(0.95, (Number(e.target.value) || 0) / 100)),
                   })
                 }
                 className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
               />
               <p className="text-[10px] text-amber-300 mt-1">
-                Below auto-open holds CLOSED for guard confirm
+                Below auto-open holds or alerts guard
+              </p>
+            </div>
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                Barrier Hold-Open Duration (Seconds)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={120}
+                step={0.5}
+                value={settings.barrier_hold_seconds ?? 6}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    barrier_hold_seconds: Math.max(1, Math.min(120, Number(e.target.value) || 6)),
+                  })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm text-white"
+              />
+              <p className="text-[10px] text-sky-300 mt-1">
+                Relay pulse / gate open duration (1–120s)
+              </p>
+            </div>
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                When Accuracy &lt; Auto-Open Cutoff
+              </label>
+              <select
+                value={settings.low_accuracy_action || 'WAIT_GUARD_REMOTE'}
+                onChange={(e) =>
+                  setSettings({ ...settings, low_accuracy_action: e.target.value })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white"
+              >
+                <option value="WAIT_GUARD_REMOTE">Wait for Guard / Remote (Never block remote)</option>
+                <option value="AUTO_OPEN">Auto-Open Gate Even Below Cutoff</option>
+              </select>
+              <p className="text-[10px] text-slate-400 mt-1">
+                Physical IR remote &amp; guard manual button always remain active
               </p>
             </div>
             <div className="col-span-2 pt-1 space-y-2">

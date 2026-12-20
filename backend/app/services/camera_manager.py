@@ -91,6 +91,7 @@ class CameraWorker:
             max_workers=1, thread_name_prefix=f"cam-scan-{camera_id}"
         )
         self._scan_busy = threading.Event()
+        self._scan_busy_since: float = 0.0
         self._status: str = "OFFLINE"
         self._fps: float = 0.0
         self._resolution: str = ""
@@ -377,6 +378,36 @@ class CameraWorker:
                     )
                     if now - last_ai_check >= poll_interval:
                         last_ai_check = now
+                        # Deadlock watchdog: if a scan worker gets stuck > 40s, log, release & auto-pause safely
+                        if self._scan_busy.is_set() and self._scan_busy_since and (now - self._scan_busy_since) > 40.0:
+                            trace_logger.log(
+                                "DEADLOCK_GUARD",
+                                f"Cam#{cam.id} ({cam.name}) scan worker exceeded 40s; clearing lock and auto-pausing to prevent deadlock.",
+                                level="ERROR",
+                            )
+                            try:
+                                with SessionLocal() as db:
+                                    from app.models import AuditLog
+
+                                    db_cam = db.query(Camera).filter(Camera.id == cam.id).first()
+                                    if db_cam:
+                                        db_cam.is_active = False
+                                    db.add(
+                                        AuditLog(
+                                            username="SYSTEM",
+                                            action="DEADLOCK_AUTO_PAUSE",
+                                            camera_id=cam.id,
+                                            details=f"Camera '{cam.name}' scan lock exceeded 40s and was auto-paused.",
+                                        )
+                                    )
+                                    db.commit()
+                            except Exception:
+                                pass
+                            self._scan_busy.clear()
+                            self._scan_busy_since = 0.0
+                            self._set_status("PAUSED", "Auto-paused after scan deadlock guard (>40s)")
+                            break
+
                         motion, _ = self._motion_detector.has_motion(
                             cam.id,
                             frame,
@@ -386,6 +417,7 @@ class CameraWorker:
                         )
                         if motion and not self._scan_busy.is_set():
                             self._scan_busy.set()
+                            self._scan_busy_since = now
                             self._scan_executor.submit(
                                 self._run_async_scan, frame.copy(), cam, now
                             )

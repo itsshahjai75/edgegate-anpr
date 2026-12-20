@@ -461,12 +461,12 @@ export default function CamerasPage({ serviceStatus }) {
                   {cam.is_active ? (
                     <>
                       <PauseCircle className="h-3.5 w-3.5" />
-                      Pause
+                      Stop Scanning
                     </>
                   ) : (
                     <>
                       <PlayCircle className="h-3.5 w-3.5" />
-                      Enable
+                      Start Scanning
                     </>
                   )}
                 </button>

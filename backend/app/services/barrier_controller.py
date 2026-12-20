@@ -602,7 +602,15 @@ class BarrierController:
         relay_off = bytes.fromhex(config.get("off_hex", "A00100A1"))
 
         com_lock = self._get_com_lock(port)
-        with com_lock:
+        acquired = com_lock.acquire(timeout=4.0)
+        if not acquired:
+            trace_logger.log(
+                "BARRIER",
+                f"Serial COM lock timeout on {port} (avoided deadlock)",
+                level="ERROR",
+            )
+            raise TimeoutError(f"Serial COM port {port} busy timeout (avoided deadlock)")
+        try:
             with serial.Serial(port, baudrate=baud, timeout=2) as ser:
                 if open_cmd:
                     ser.write(relay_on)
@@ -615,6 +623,8 @@ class BarrierController:
                 ser.write(relay_off)
                 ser.flush()
                 return f"Serial {port}@{baud} sent OFF frame"
+        finally:
+            com_lock.release()
 
     def _trigger_http_relay(self, config: dict[str, Any], *, url: str, action: str) -> str:
         """Send a local LAN HTTP request (supporting Digest/Basic Auth for IP camera relays)."""

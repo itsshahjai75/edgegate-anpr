@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import api, { buildMediaUrl, downloadAuthenticatedFile } from '../api/client';
+import PaginationBar from '../components/PaginationBar';
 import PlateHistoryModal, { getAccuracyBorderClass } from '../components/PlateHistoryModal';
 import ScanImageLightbox from '../components/ScanImageLightbox';
 import StatusBadge from '../components/StatusBadge';
@@ -43,6 +44,8 @@ export default function AnalysisPage() {
   const [loading, setLoading] = useState(true);
   const [selectedPlate, setSelectedPlate] = useState(null);
   const [lightboxState, setLightboxState] = useState({ scan: null, index: 0 });
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
 
   const buildParams = () => {
     const p = {};
@@ -63,6 +66,7 @@ export default function AnalysisPage() {
       setSummary(res.data.summary || null);
       if (retRes?.data) setRetentionInfo(retRes.data);
       setSelectedIds([]);
+      setPage(1);
     } finally {
       setLoading(false);
     }
@@ -465,141 +469,180 @@ export default function AnalysisPage() {
         </div>
       )}
 
-      {/* Results Table */}
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/90 overflow-x-auto">
-        <table className="w-full text-left text-xs">
-          <thead className="bg-slate-950/70 text-[11px] uppercase text-slate-400 border-b border-slate-800">
-            <tr>
-              <th className="px-3 py-3 w-8">
-                <input
-                  type="checkbox"
-                  checked={allVisibleSelected}
-                  onChange={toggleSelectAll}
-                  title="Select all visible rows"
-                />
-              </th>
-              <th className="px-4 py-3">Time</th>
-              <th className="px-4 py-3">Plate (Click History)</th>
-              <th className="px-4 py-3">Vehicle Type</th>
-              <th className="px-4 py-3">Member &amp; Flat</th>
-              <th className="px-4 py-3">Camera / Type</th>
-              <th className="px-4 py-3">Accuracy</th>
-              <th className="px-4 py-3">Response</th>
-              <th className="px-4 py-3">Status</th>
-              <th className="px-4 py-3">Images (Main · Marked · Plate)</th>
-              <th className="px-3 py-3 text-right">Delete</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800">
-            {loading ? (
+      {/* Results Table with bounded dual scroll + pagination + uncropped thumbnails */}
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/90 overflow-hidden">
+        <div className="max-h-[65vh] overflow-auto">
+          <table className="w-full min-w-[1220px] text-left text-xs">
+            <thead className="sticky top-0 z-10 bg-slate-950 text-[11px] uppercase text-slate-400 border-b border-slate-800">
               <tr>
-                <td colSpan={11} className="px-4 py-8 text-center text-slate-400">
-                  <RefreshCw className="h-4 w-4 animate-spin inline mr-2" />
-                  Querying rolling logs...
-                </td>
+                <th className="px-3 py-3 w-8">
+                  <input
+                    type="checkbox"
+                    checked={allVisibleSelected}
+                    onChange={toggleSelectAll}
+                    title="Select all visible rows"
+                  />
+                </th>
+                <th className="px-4 py-3 whitespace-nowrap">Date &amp; Time</th>
+                <th className="px-4 py-3 whitespace-nowrap">Plate (Click History)</th>
+                <th className="px-4 py-3 whitespace-nowrap">Vehicle Type</th>
+                <th className="px-4 py-3 whitespace-nowrap">Member &amp; Flat</th>
+                <th className="px-4 py-3 whitespace-nowrap">Camera / Type</th>
+                <th className="px-4 py-3 whitespace-nowrap">Accuracy</th>
+                <th className="px-4 py-3 whitespace-nowrap">Response</th>
+                <th className="px-4 py-3 whitespace-nowrap">Status</th>
+                <th className="px-4 py-3 whitespace-nowrap">Images (Main · Marked · Plate)</th>
+                <th className="px-3 py-3 text-right whitespace-nowrap">Delete</th>
               </tr>
-            ) : items.length === 0 ? (
-              <tr>
-                <td colSpan={11} className="px-4 py-8 text-center text-slate-500">
-                  No logs match the selected filters.
-                </td>
-              </tr>
-            ) : (
-              items.map((row) => (
-                <tr key={row.id} className="hover:bg-slate-800/35">
-                  <td className="px-3 py-3">
-                    <input
-                      type="checkbox"
-                      checked={selectedIds.includes(row.id)}
-                      onChange={() => toggleSelectRow(row.id)}
-                    />
-                  </td>
-                  <td className="px-4 py-3 text-slate-300 whitespace-nowrap">
-                    {new Date(row.timestamp).toLocaleString()}
-                  </td>
-                  <td className="px-4 py-3">
-                    {row.detected_text ? (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedPlate(row.detected_text)}
-                        className={`font-mono font-bold px-2.5 py-0.5 rounded ${getAccuracyBorderClass(
-                          row.confidence
-                        )}`}
-                      >
-                        {row.detected_text}
-                      </button>
-                    ) : (
-                      <span className="font-mono text-rose-300 border border-rose-500/60 px-2 py-0.5 rounded">
-                        UNREADABLE
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-4 py-3 whitespace-nowrap">
-                    <span className="inline-flex items-center rounded-md border border-slate-700 bg-slate-800/80 px-2 py-0.5 text-[11px] font-semibold text-sky-200">
-                      {row.vehicle_type || 'Unknown'}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3 text-slate-300">
-                    <div className="font-medium text-white">{row.member_name || 'Non-Member'}</div>
-                    <div className="text-[11px] text-slate-400">{row.flat_number || '-'}</div>
-                  </td>
-                  <td className="px-4 py-3 text-slate-300">
-                    <div>{row.camera_name}</div>
-                    <span className="text-[10px] font-bold text-sky-300">{row.camera_type}</span>
-                  </td>
-                  <td className="px-4 py-3 font-semibold text-white">
-                    {Math.round((row.confidence || 0) * 100)}%
-                  </td>
-                  <td className="px-4 py-3 text-slate-300">
-                    <span className="inline-flex items-center gap-1">
-                      <Clock className="h-3 w-3 text-sky-400" />
-                      {(row.response_time_ms / 1000).toFixed(2)}s
-                    </span>
-                  </td>
-                  <td className="px-4 py-3 space-y-1">
-                    {row.log_tag && <StatusBadge value={row.log_tag.replaceAll(' ', '_')} />}
-                    <div>
-                      <StatusBadge value={row.scan_status} />
-                    </div>
-                    <div>
-                      <StatusBadge value={row.barrier_action} />
-                    </div>
-                  </td>
-                  <td className="px-4 py-3">
-                    <div className="flex items-center gap-1.5">
-                      {(row.snapshot_urls || []).slice(0, 3).map((u, idx) => (
-                        <button
-                          key={idx}
-                          type="button"
-                          onClick={() => setLightboxState({ scan: row, index: idx })}
-                          title={['Main', 'Marked', 'Plate'][idx] || `Image ${idx + 1}`}
-                          className="rounded border border-slate-700 hover:border-emerald-400 overflow-hidden"
-                        >
-                          <img
-                            src={buildMediaUrl(u)}
-                            alt={['Main', 'Marked', 'Plate'][idx] || `Img ${idx + 1}`}
-                            className="h-9 w-12 object-cover"
-                          />
-                        </button>
-                      ))}
-                    </div>
-                  </td>
-                  <td className="px-3 py-3 text-right">
-                    <button
-                      type="button"
-                      disabled={deleting}
-                      onClick={() => handleDeleteSingle(row)}
-                      title="Delete log and saved images"
-                      className="rounded-lg border border-slate-700 hover:border-rose-500/60 hover:bg-rose-500/15 p-1.5 text-slate-400 hover:text-rose-300"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+            </thead>
+            <tbody className="divide-y divide-slate-800">
+              {loading ? (
+                <tr>
+                  <td colSpan={11} className="px-4 py-8 text-center text-slate-400">
+                    <RefreshCw className="h-4 w-4 animate-spin inline mr-2" />
+                    Querying rolling logs...
                   </td>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
+              ) : items.length === 0 ? (
+                <tr>
+                  <td colSpan={11} className="px-4 py-8 text-center text-slate-500">
+                    No logs match the selected filters.
+                  </td>
+                </tr>
+              ) : (
+                items.slice((page - 1) * pageSize, page * pageSize).map((row) => {
+                  const tsObj = new Date(row.timestamp);
+                  const tsValid = !Number.isNaN(tsObj.getTime());
+                  return (
+                    <tr key={row.id} className="hover:bg-slate-800/35">
+                      <td className="px-3 py-3">
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.includes(row.id)}
+                          onChange={() => toggleSelectRow(row.id)}
+                        />
+                      </td>
+                      <td className="px-4 py-3 text-slate-300 whitespace-nowrap">
+                        <div className="font-semibold text-white">
+                          {tsValid
+                            ? tsObj.toLocaleDateString(undefined, {
+                                year: 'numeric',
+                                month: 'short',
+                                day: '2-digit',
+                              })
+                            : '—'}
+                        </div>
+                        <div className="font-mono text-[11px] text-emerald-300">
+                          {tsValid
+                            ? tsObj.toLocaleTimeString(undefined, {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                second: '2-digit',
+                                hour12: true,
+                              })
+                            : '—'}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        {row.detected_text ? (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedPlate(row.detected_text)}
+                            className={`font-mono font-bold px-2.5 py-0.5 rounded ${getAccuracyBorderClass(
+                              row.confidence
+                            )}`}
+                          >
+                            {row.detected_text}
+                          </button>
+                        ) : (
+                          <span className="font-mono text-rose-300 border border-rose-500/60 px-2 py-0.5 rounded">
+                            UNREADABLE
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <span className="inline-flex items-center rounded-md border border-slate-700 bg-slate-800/80 px-2 py-0.5 text-[11px] font-semibold text-sky-200">
+                          {row.vehicle_type || 'Unknown'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-slate-300 whitespace-nowrap">
+                        <div className="font-medium text-white">{row.member_name || 'Non-Member'}</div>
+                        <div className="text-[11px] text-slate-400">{row.flat_number || '-'}</div>
+                      </td>
+                      <td className="px-4 py-3 text-slate-300 whitespace-nowrap">
+                        <div>{row.camera_name}</div>
+                        <span className="text-[10px] font-bold text-sky-300">{row.camera_type}</span>
+                      </td>
+                      <td className="px-4 py-3 font-semibold text-white whitespace-nowrap">
+                        {Math.round((row.confidence || 0) * 100)}%
+                      </td>
+                      <td className="px-4 py-3 text-slate-300 whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="h-3 w-3 text-sky-400" />
+                          {(row.response_time_ms / 1000).toFixed(2)}s
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 space-y-1 whitespace-nowrap">
+                        {row.log_tag && <StatusBadge value={row.log_tag.replaceAll(' ', '_')} />}
+                        <div>
+                          <StatusBadge value={row.scan_status} />
+                        </div>
+                        <div>
+                          <StatusBadge value={row.barrier_action} />
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <div className="flex items-center gap-2 shrink-0">
+                          {(row.snapshot_urls || []).slice(0, 3).map((u, idx) => (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => setLightboxState({ scan: row, index: idx })}
+                              title={['Main', 'Marked', 'Plate'][idx] || `Image ${idx + 1}`}
+                              className="group relative shrink-0 rounded border border-slate-700 hover:border-emerald-400 bg-slate-950 overflow-hidden"
+                            >
+                              <img
+                                src={buildMediaUrl(u)}
+                                alt={['Main', 'Marked', 'Plate'][idx] || `Img ${idx + 1}`}
+                                className="h-14 w-20 min-w-[80px] object-contain bg-slate-950"
+                              />
+                              <span className="absolute bottom-0 inset-x-0 bg-slate-950/85 text-[9px] font-semibold text-slate-200 text-center leading-tight py-0.5">
+                                {['Main', 'Marked', 'Plate'][idx]}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </td>
+                      <td className="px-3 py-3 text-right">
+                        <button
+                          type="button"
+                          disabled={deleting}
+                          onClick={() => handleDeleteSingle(row)}
+                          title="Delete log and saved images"
+                          className="rounded-lg border border-slate-700 hover:border-rose-500/60 hover:bg-rose-500/15 p-1.5 text-slate-400 hover:text-rose-300"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <PaginationBar
+          page={page}
+          pageSize={pageSize}
+          total={items.length}
+          onPageChange={setPage}
+          onPageSizeChange={(sz) => {
+            setPageSize(sz);
+            setPage(1);
+          }}
+          itemLabel="logs"
+        />
       </div>
 
       <ScanImageLightbox

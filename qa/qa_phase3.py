@@ -265,7 +265,7 @@ def main() -> int:
                 client.post(
                     "/api/vehicles",
                     headers=headers,
-                    json={"plate_number": expected_plate, "owner_name": "Web UI Driver"},
+                    json={"plate_number": expected_plate, "flat_number": "W-303", "owner_name": "Web UI Driver"},
                 )
                 plate_img = (ROOT_DIR / config["test_plate_image"]).read_bytes()
                 sim = client.post(

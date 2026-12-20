@@ -3,9 +3,12 @@ import {
   AlertTriangle,
   Car,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Download,
   Edit2,
   FileSpreadsheet,
+  FileText,
   Plus,
   Search,
   ToggleLeft,
@@ -16,7 +19,26 @@ import {
   X,
 } from 'lucide-react';
 import api, { downloadAuthenticatedFile } from '../api/client';
+import PaginationBar from '../components/PaginationBar';
 import PlateHistoryModal from '../components/PlateHistoryModal';
+
+function formatApiError(err, fallback = 'Something went wrong. Please check your entries and try again.') {
+  const detail = err?.response?.data?.detail;
+  if (!detail) return err?.message || fallback;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    return detail
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        const field = Array.isArray(item.loc) ? item.loc[item.loc.length - 1] : '';
+        const msg = item.msg || 'Invalid value';
+        return field ? `${field}: ${msg}` : msg;
+      })
+      .join(' · ');
+  }
+  if (typeof detail === 'object' && detail.message) return detail.message;
+  return fallback;
+}
 
 const EMPTY_FORM = {
   plate_number: '',
@@ -33,6 +55,8 @@ const EMPTY_FORM = {
 
 const EMPTY_RESIDENT = {
   name: '',
+  plate_number: '',
+  vehicle_type: '4-Wheeler',
   flat_number: '',
   mobile_number: '',
   email: '',
@@ -41,17 +65,26 @@ const EMPTY_RESIDENT = {
 };
 
 export default function VehiclesPage() {
-  const [subTab, setSubTab] = useState('vehicles'); // vehicles | residents | bulk
+  const [subTab, setSubTab] = useState('vehicles'); // vehicles | residents | bulk | csv
   const [vehicles, setVehicles] = useState([]);
   const [residents, setResidents] = useState([]);
   const [search, setSearch] = useState('');
   const [activeOnly, setActiveOnly] = useState(false);
+
+  // Pagination states
+  const [vehPage, setVehPage] = useState(1);
+  const [vehPageSize, setVehPageSize] = useState(25);
+  const [resPage, setResPage] = useState(1);
+  const [resPageSize, setResPageSize] = useState(12);
+  const [bulkPage, setBulkPage] = useState(1);
+  const [bulkPageSize, setBulkPageSize] = useState(25);
 
   // Vehicle modal
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const [form, setForm] = useState(EMPTY_FORM);
   const [error, setError] = useState('');
+  const [modalError, setModalError] = useState('');
   const [saving, setSaving] = useState(false);
 
   // Resident modal
@@ -59,12 +92,20 @@ export default function VehiclesPage() {
   const [editingResId, setEditingResId] = useState(null);
   const [resForm, setResForm] = useState(EMPTY_RESIDENT);
 
-  // Bulk Excel upload state
+  // Bulk Excel upload & CSV/Text paste state
   const [bulkBatch, setBulkBatch] = useState(null);
   const [uploadingBulk, setUploadingBulk] = useState(false);
   const [editingItemId, setEditingItemId] = useState(null);
   const [itemEditDraft, setItemEditDraft] = useState({});
   const [bulkMsg, setBulkMsg] = useState('');
+  const [failedExpanded, setFailedExpanded] = useState(true);
+  const [csvText, setCsvText] = useState('');
+  const [csvOrder, setCsvOrder] = useState('auto'); // auto | plate_flat | flat_plate
+
+  // Duplicate acknowledgment modal (#4: OK hidden until user picks Replace or Skip)
+  const [dupChoice, setDupChoice] = useState(''); // '' | 'replace' | 'skip'
+  const [resolvingDup, setResolvingDup] = useState(false);
+
   const [plateHistory, setPlateHistory] = useState(null);
 
   const loadVehicles = async () => {
@@ -87,6 +128,8 @@ export default function VehiclesPage() {
   };
 
   useEffect(() => {
+    setVehPage(1);
+    setResPage(1);
     loadVehicles();
     loadResidents();
     loadLatestBatch();
@@ -96,9 +139,10 @@ export default function VehiclesPage() {
     setEditingId(null);
     setForm({
       ...EMPTY_FORM,
-      resident_id: residents.length ? String(residents[0].id) : '',
+      vehicle_type: '4-Wheeler',
+      resident_id: '',
     });
-    setError('');
+    setModalError('');
     setModalOpen(true);
   };
 
@@ -107,22 +151,30 @@ export default function VehiclesPage() {
     setForm({
       plate_number: v.plate_number,
       resident_id: v.resident_id ? String(v.resident_id) : '',
-      owner_name: v.owner_name,
+      owner_name: v.owner_name || '',
       flat_number: v.flat_number || '',
       mobile_number: v.mobile_number || '',
       email: v.email || '',
       company_name: v.company_name || '',
-      vehicle_type: v.vehicle_type || 'Car',
+      vehicle_type: v.vehicle_type || '4-Wheeler',
       notes: v.notes || '',
       is_active: v.is_active,
     });
-    setError('');
+    setModalError('');
     setModalOpen(true);
   };
 
   const handleSaveVehicle = async (e) => {
     e.preventDefault();
-    setError('');
+    setModalError('');
+    if (!form.plate_number.trim()) {
+      setModalError('Number Plate is required.');
+      return;
+    }
+    if (!form.flat_number.trim() && !form.resident_id) {
+      setModalError('Flat Number is required when not linking an existing resident with a flat.');
+      return;
+    }
     setSaving(true);
     try {
       const payload = {
@@ -137,7 +189,7 @@ export default function VehiclesPage() {
       setModalOpen(false);
       await Promise.all([loadVehicles(), loadResidents()]);
     } catch (err) {
-      setError(err.response?.data?.detail || 'Failed to save vehicle.');
+      setModalError(formatApiError(err, 'Failed to save vehicle.'));
     } finally {
       setSaving(false);
     }
@@ -145,12 +197,22 @@ export default function VehiclesPage() {
 
   const handleSaveResident = async (e) => {
     e.preventDefault();
-    setError('');
+    setModalError('');
+    if (!resForm.name.trim()) {
+      setModalError('Resident Full Name is required.');
+      return;
+    }
+    if (!editingResId && !resForm.plate_number.trim()) {
+      setModalError('Vehicle / Number Plate is required for creating a user.');
+      return;
+    }
     setSaving(true);
     try {
       const payload = { ...resForm };
       if (!payload.app_password) delete payload.app_password;
       if (editingResId) {
+        delete payload.plate_number;
+        delete payload.vehicle_type;
         await api.put(`/api/residents/${editingResId}`, payload);
       } else {
         await api.post('/api/residents', payload);
@@ -158,7 +220,7 @@ export default function VehiclesPage() {
       setResModalOpen(false);
       await Promise.all([loadResidents(), loadVehicles()]);
     } catch (err) {
-      setError(err.response?.data?.detail || 'Failed to save resident profile.');
+      setModalError(formatApiError(err, 'Failed to save resident profile.'));
     } finally {
       setSaving(false);
     }
@@ -170,6 +232,7 @@ export default function VehiclesPage() {
     setUploadingBulk(true);
     setBulkMsg('');
     setError('');
+    setDupChoice('');
     try {
       const fd = new FormData();
       fd.append('file', file);
@@ -177,15 +240,70 @@ export default function VehiclesPage() {
         timeout: 60000,
       });
       setBulkBatch(res.data);
+      setBulkPage(1);
+      setFailedExpanded(true);
       setBulkMsg(
-        `Processed ${res.data.total_rows} rows: ${res.data.imported_count} imported, ${res.data.unresolved_count} flagged for review.`
+        res.data.message ||
+          `Added ${res.data.imported_count} of ${res.data.total_rows} entries (${res.data.unresolved_count} flagged for review).`
       );
       await Promise.all([loadVehicles(), loadResidents()]);
     } catch (err) {
-      setError(err.response?.data?.detail || err.message || 'Bulk Excel upload failed.');
+      setError(formatApiError(err, 'Bulk Excel/CSV upload failed. Please check the file format and try again.'));
     } finally {
       setUploadingBulk(false);
       e.target.value = '';
+    }
+  };
+
+  const handleTextUpload = async () => {
+    if (!csvText.trim()) {
+      setError('Please paste or type at least one line (e.g. gj013ab1234 a-101).');
+      return;
+    }
+    setUploadingBulk(true);
+    setBulkMsg('');
+    setError('');
+    setDupChoice('');
+    try {
+      const res = await api.post('/api/vehicles/bulk/text-upload', {
+        text: csvText,
+        column_order: csvOrder,
+        duplicate_action: 'ask',
+      });
+      setBulkBatch(res.data);
+      setBulkPage(1);
+      setFailedExpanded(true);
+      setBulkMsg(
+        res.data.message ||
+          `Added ${res.data.imported_count} of ${res.data.total_rows} entries (${res.data.unresolved_count} need correction).`
+      );
+      await Promise.all([loadVehicles(), loadResidents()]);
+    } catch (err) {
+      setError(formatApiError(err, 'Quick CSV/text upload failed. Check your lines and try again.'));
+    } finally {
+      setUploadingBulk(false);
+    }
+  };
+
+  const handleResolveDuplicates = async () => {
+    if (!bulkBatch?.id || !dupChoice) return;
+    setResolvingDup(true);
+    setError('');
+    try {
+      const res = await api.post(`/api/vehicles/bulk/batches/${bulkBatch.id}/resolve-duplicates`, {
+        action: dupChoice,
+      });
+      setBulkBatch(res.data);
+      setDupChoice('');
+      setBulkMsg(
+        res.data.message ||
+          `Duplicates ${dupChoice === 'replace' ? 'replaced' : 'skipped'}. Total imported: ${res.data.imported_count}/${res.data.total_rows}.`
+      );
+      await Promise.all([loadVehicles(), loadResidents()]);
+    } catch (err) {
+      setError(formatApiError(err, 'Failed to resolve duplicate plates.'));
+    } finally {
+      setResolvingDup(false);
     }
   };
 
@@ -251,7 +369,7 @@ export default function VehiclesPage() {
             onClick={() => {
               setEditingResId(null);
               setResForm(EMPTY_RESIDENT);
-              setError('');
+              setModalError('');
               setResModalOpen(true);
             }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 px-3.5 py-2 text-xs font-semibold text-sky-200"
@@ -275,7 +393,8 @@ export default function VehiclesPage() {
         {[
           { id: 'vehicles', label: `Vehicles (${vehicles.length})`, icon: Car },
           { id: 'residents', label: `Resident Profiles (${residents.length})`, icon: Users },
-          { id: 'bulk', label: 'Bulk Excel Upload & Validation', icon: FileSpreadsheet },
+          { id: 'bulk', label: 'Bulk Excel / CSV Upload', icon: FileSpreadsheet },
+          { id: 'csv', label: 'Quick CSV / Text Paste', icon: FileText },
         ].map((t) => {
           const Icon = t.icon;
           return (
@@ -297,12 +416,15 @@ export default function VehiclesPage() {
       </div>
 
       {error && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
-          {error}
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200 flex items-center justify-between gap-2">
+          <span>{error}</span>
+          <button type="button" onClick={() => setError('')} className="text-rose-300 hover:text-white">
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
-      {subTab !== 'bulk' && (
+      {(subTab === 'vehicles' || subTab === 'residents') && (
         <div className="flex flex-wrap items-center gap-3">
           <div className="relative flex-1 min-w-[240px]">
             <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -330,165 +452,202 @@ export default function VehiclesPage() {
 
       {/* TAB 1: VEHICLES */}
       {subTab === 'vehicles' && (
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/90 overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-950/70 text-[11px] uppercase text-slate-400 border-b border-slate-800">
-              <tr>
-                <th className="px-4 py-3">Plate Number</th>
-                <th className="px-4 py-3">Member / Owner</th>
-                <th className="px-4 py-3">Flat &amp; Contact</th>
-                <th className="px-4 py-3">Type</th>
-                <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800">
-              {vehicles.map((v) => (
-                <tr key={v.id} className="hover:bg-slate-800/40">
-                  <td className="px-4 py-3">
-                    <button
-                      type="button"
-                      onClick={() => setPlateHistory(v.plate_number)}
-                      className="font-mono font-bold text-emerald-300 hover:underline"
-                    >
-                      {v.plate_number}
-                    </button>
-                  </td>
-                  <td className="px-4 py-3">
-                    <div className="font-medium text-white">{v.owner_name}</div>
-                    {v.company_name && <div className="text-[11px] text-slate-400">{v.company_name}</div>}
-                  </td>
-                  <td className="px-4 py-3 text-slate-300">
-                    <div>{v.flat_number ? `Flat ${v.flat_number}` : '-'}</div>
-                    <div className="text-[11px] text-slate-400">
-                      {v.mobile_number || ''} {v.email ? `· ${v.email}` : ''}
-                    </div>
-                  </td>
-                  <td className="px-4 py-3 text-slate-300">{v.vehicle_type || 'Car'}</td>
-                  <td className="px-4 py-3">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await api.patch(`/api/vehicles/${v.id}/toggle`);
-                        await loadVehicles();
-                      }}
-                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                        v.is_active
-                          ? 'bg-emerald-500/15 text-emerald-300'
-                          : 'bg-slate-700/60 text-slate-400'
-                      }`}
-                    >
-                      {v.is_active ? <ToggleRight className="h-3.5 w-3.5" /> : <ToggleLeft className="h-3.5 w-3.5" />}
-                      {v.is_active ? 'Active' : 'Disabled'}
-                    </button>
-                  </td>
-                  <td className="px-4 py-3 text-right space-x-1">
-                    <button
-                      type="button"
-                      onClick={() => openEditVehicle(v)}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
-                    >
-                      <Edit2 className="h-4 w-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await api.delete(`/api/vehicles/${v.id}`);
-                        await loadVehicles();
-                      }}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
-                  </td>
-                </tr>
-              ))}
-              {vehicles.length === 0 && (
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/90 overflow-hidden">
+          <div className="max-h-[60vh] overflow-auto">
+            <table className="w-full min-w-[900px] text-left text-xs">
+              <thead className="sticky top-0 z-10 bg-slate-950 text-[11px] uppercase text-slate-400 border-b border-slate-800">
                 <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
-                    No vehicles found. Add manually or upload a Bulk Excel sheet.
-                  </td>
+                  <th className="px-4 py-3 whitespace-nowrap">Plate Number</th>
+                  <th className="px-4 py-3 whitespace-nowrap">Member / Owner</th>
+                  <th className="px-4 py-3 whitespace-nowrap">Flat &amp; Contact</th>
+                  <th className="px-4 py-3 whitespace-nowrap">Type</th>
+                  <th className="px-4 py-3 whitespace-nowrap">Status</th>
+                  <th className="px-4 py-3 text-right whitespace-nowrap">Actions</th>
                 </tr>
-              )}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-800">
+                {vehicles.slice((vehPage - 1) * vehPageSize, vehPage * vehPageSize).map((v) => (
+                  <tr key={v.id} className="hover:bg-slate-800/40">
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => setPlateHistory(v.plate_number)}
+                        className="font-mono font-bold text-emerald-300 hover:underline"
+                      >
+                        {v.plate_number}
+                      </button>
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <div className="font-medium text-white">{v.owner_name || (v.flat_number ? `Flat ${v.flat_number}` : 'Resident')}</div>
+                      {v.company_name && <div className="text-[11px] text-slate-400">{v.company_name}</div>}
+                    </td>
+                    <td className="px-4 py-3 text-slate-300 whitespace-nowrap">
+                      <div>{v.flat_number ? `Flat ${v.flat_number}` : '-'}</div>
+                      <div className="text-[11px] text-slate-400">
+                        {v.mobile_number || ''} {v.email ? `· ${v.email}` : ''}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3 text-slate-300 whitespace-nowrap">{v.vehicle_type || '4-Wheeler'}</td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await api.patch(`/api/vehicles/${v.id}/toggle`);
+                          await loadVehicles();
+                        }}
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                          v.is_active
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'bg-slate-700/60 text-slate-400'
+                        }`}
+                      >
+                        {v.is_active ? <ToggleRight className="h-3.5 w-3.5" /> : <ToggleLeft className="h-3.5 w-3.5" />}
+                        {v.is_active ? 'Active' : 'Disabled'}
+                      </button>
+                    </td>
+                    <td className="px-4 py-3 text-right space-x-1 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => openEditVehicle(v)}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                      >
+                        <Edit2 className="h-4 w-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await api.delete(`/api/vehicles/${v.id}`);
+                          await loadVehicles();
+                        }}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {vehicles.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                      No vehicles found. Add manually, paste CSV text, or upload a Bulk Excel sheet.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+          <PaginationBar
+            page={vehPage}
+            pageSize={vehPageSize}
+            total={vehicles.length}
+            onPageChange={setVehPage}
+            onPageSizeChange={(sz) => {
+              setVehPageSize(sz);
+              setVehPage(1);
+            }}
+            itemLabel="vehicles"
+          />
         </div>
       )}
 
       {/* TAB 2: RESIDENT PROFILES */}
       {subTab === 'residents' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {residents.map((r) => (
-            <div key={r.id} className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4 space-y-2">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="text-sm font-bold text-white">{r.name}</div>
-                  <div className="text-xs text-emerald-300 font-semibold">Flat {r.flat_number}</div>
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {residents.slice((resPage - 1) * resPageSize, resPage * resPageSize).map((r) => (
+              <div key={r.id} className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4 space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-bold text-white">{r.name}</div>
+                    <div className="text-xs text-emerald-300 font-semibold">
+                      {r.flat_number ? `Flat ${r.flat_number}` : 'Flat Optional'}
+                    </div>
+                  </div>
+                  <div className="flex gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingResId(r.id);
+                        setResForm({
+                          name: r.name,
+                          plate_number: '',
+                          vehicle_type: '4-Wheeler',
+                          flat_number: r.flat_number || '',
+                          mobile_number: r.mobile_number || '',
+                          email: r.email || '',
+                          app_username: r.app_username || r.mobile_number || '',
+                          app_password: '',
+                        });
+                        setModalError('');
+                        setResModalOpen(true);
+                      }}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                    >
+                      <Edit2 className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await api.delete(`/api/residents/${r.id}`);
+                        await Promise.all([loadResidents(), loadVehicles()]);
+                      }}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
-                <div className="flex gap-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingResId(r.id);
-                      setResForm({
-                        name: r.name,
-                        flat_number: r.flat_number,
-                        mobile_number: r.mobile_number,
-                        email: r.email || '',
-                        app_username: r.app_username || r.mobile_number,
-                        app_password: '',
-                      });
-                      setResModalOpen(true);
-                    }}
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
-                  >
-                    <Edit2 className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await api.delete(`/api/residents/${r.id}`);
-                      await Promise.all([loadResidents(), loadVehicles()]);
-                    }}
-                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                <div className="text-xs text-slate-400 space-y-0.5">
+                  <div>Mobile: {r.mobile_number || 'Optional / Not set'}</div>
+                  {r.email && <div>Email: {r.email}</div>}
+                  <div>
+                    Resident App Login:{' '}
+                    <span className="font-mono text-slate-200">{r.app_username || r.mobile_number || 'Auto'}</span>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {(r.vehicles || []).map((v) => (
+                    <button
+                      key={v.id}
+                      type="button"
+                      onClick={() => setPlateHistory(v.plate_number)}
+                      className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-200"
+                    >
+                      {v.plate_number}
+                    </button>
+                  ))}
+                  {(r.vehicles || []).length === 0 && (
+                    <span className="text-[11px] text-slate-500">No vehicles linked yet</span>
+                  )}
                 </div>
               </div>
-              <div className="text-xs text-slate-400 space-y-0.5">
-                <div>Mobile: {r.mobile_number}</div>
-                {r.email && <div>Email: {r.email}</div>}
-                <div>Resident App Login: <span className="font-mono text-slate-200">{r.app_username || r.mobile_number}</span></div>
-              </div>
-              <div className="flex flex-wrap gap-1.5 pt-1">
-                {(r.vehicles || []).map((v) => (
-                  <button
-                    key={v.id}
-                    type="button"
-                    onClick={() => setPlateHistory(v.plate_number)}
-                    className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-200"
-                  >
-                    {v.plate_number}
-                  </button>
-                ))}
-                {(r.vehicles || []).length === 0 && (
-                  <span className="text-[11px] text-slate-500">No vehicles linked yet</span>
-                )}
-              </div>
-            </div>
-          ))}
+            ))}
+          </div>
+          <div className="rounded-xl border border-slate-800 overflow-hidden">
+            <PaginationBar
+              page={resPage}
+              pageSize={resPageSize}
+              total={residents.length}
+              onPageChange={setResPage}
+              onPageSizeChange={(sz) => {
+                setResPageSize(sz);
+                setResPage(1);
+              }}
+              pageSizeOptions={[12, 24, 48, 96]}
+              itemLabel="residents"
+            />
+          </div>
         </div>
       )}
 
-      {/* TAB 3: BULK EXCEL TEMPLATE & VALIDATION */}
+      {/* TAB 3: BULK EXCEL / CSV TEMPLATE & VALIDATION */}
       {subTab === 'bulk' && (
         <div className="space-y-5">
           <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h3 className="text-sm font-bold text-white">Bulk Excel Vehicle &amp; Member Upload</h3>
+              <h3 className="text-sm font-bold text-white">Bulk Excel / CSV Vehicle Upload</h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Download template, fill Member + Plate details, and upload. Duplicates, wrong plate syntax, or missing fields are automatically flagged as Non-Member for review.
+                Only <strong>Plate Number</strong> and <strong>Flat Number</strong> are mandatory (Member Name, Mobile &amp; Email are optional). Valid entries import immediately (e.g. 5/100) while problematic rows appear in the expandable error box below.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
@@ -502,15 +661,20 @@ export default function VehiclesPage() {
               </button>
               <label className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 px-3.5 py-2 text-xs font-semibold text-slate-950 cursor-pointer">
                 <Upload className="h-4 w-4" />
-                {uploadingBulk ? 'Validating...' : 'Upload Filled Excel (.xlsx)'}
-                <input type="file" accept=".xlsx,.xlsm" onChange={handleBulkUpload} className="hidden" />
+                {uploadingBulk ? 'Uploading & Validating...' : 'Upload Excel (.xlsx) or CSV (.csv)'}
+                <input type="file" accept=".xlsx,.xlsm,.csv" onChange={handleBulkUpload} className="hidden" />
               </label>
             </div>
           </div>
 
           {bulkMsg && (
-            <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
-              {bulkMsg}
+            <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200 flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold">{bulkMsg}</span>
+              {bulkBatch?.pending_duplicate_count > 0 && (
+                <span className="text-amber-300 font-bold">
+                  {bulkBatch.pending_duplicate_count} duplicate plate(s) awaiting your action!
+                </span>
+              )}
             </div>
           )}
 
@@ -518,11 +682,13 @@ export default function VehiclesPage() {
             <>
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                 <div className="rounded-xl border border-slate-800 bg-slate-900 p-3">
-                  <div className="text-[11px] text-slate-400">Total Rows</div>
-                  <div className="text-xl font-bold text-white">{bulkBatch.total_rows}</div>
+                  <div className="text-[11px] text-slate-400">Added / Total</div>
+                  <div className="text-xl font-bold text-white">
+                    {bulkBatch.imported_count} / {bulkBatch.total_rows}
+                  </div>
                 </div>
                 <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3">
-                  <div className="text-[11px] text-emerald-300">Imported Members</div>
+                  <div className="text-[11px] text-emerald-300">Imported</div>
                   <div className="text-xl font-bold text-emerald-200">{bulkBatch.imported_count}</div>
                 </div>
                 <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3">
@@ -530,23 +696,67 @@ export default function VehiclesPage() {
                   <div className="text-xl font-bold text-amber-200">{bulkBatch.duplicate_count}</div>
                 </div>
                 <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3">
-                  <div className="text-[11px] text-rose-300">Wrong Syntax</div>
+                  <div className="text-[11px] text-rose-300">Invalid Plate</div>
                   <div className="text-xl font-bold text-rose-200">{bulkBatch.invalid_syntax_count}</div>
                 </div>
                 <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3">
-                  <div className="text-[11px] text-rose-300">Missing Fields</div>
+                  <div className="text-[11px] text-rose-300">Missing Plate / Flat</div>
                   <div className="text-xl font-bold text-rose-200">{bulkBatch.missing_fields_count}</div>
                 </div>
               </div>
+
+              {/* Expandable Failed Rows Summary Box */}
+              {(bulkBatch.failed_items?.length > 0 || bulkBatch.unresolved_count > 0) && (
+                <div className="rounded-2xl border border-rose-500/40 bg-rose-950/20 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setFailedExpanded((v) => !v)}
+                    className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-rose-500/10 transition"
+                  >
+                    <div className="flex items-center gap-2 text-xs font-bold text-rose-200">
+                      {failedExpanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+                      <AlertTriangle className="h-4 w-4 text-rose-400" />
+                      <span>
+                        {bulkBatch.unresolved_count} entries were not added (Click to {failedExpanded ? 'collapse' : 'expand'} exact error details)
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-rose-300">Fix inline or export Excel</span>
+                  </button>
+
+                  {failedExpanded && (
+                    <div className="border-t border-rose-500/30 max-h-64 overflow-auto divide-y divide-rose-500/20 px-4 py-2 text-xs">
+                      {(bulkBatch.items || [])
+                        .filter((it) => !it.resolved)
+                        .map((it) => (
+                          <div key={it.id} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                            <div className="space-y-0.5">
+                              <div className="font-semibold text-white">
+                                Row #{it.row_number}: Plate{' '}
+                                <span className="font-mono text-amber-300">{it.raw_plate || '(empty)'}</span> · Flat{' '}
+                                <span className="text-sky-300">{it.flat_number || '(empty)'}</span>
+                                {it.member_name ? ` · Name: ${it.member_name}` : ''}
+                                {it.email ? ` · Email: ${it.email}` : ''}
+                              </div>
+                              <div className="text-[11px] text-rose-300">{it.error_reason}</div>
+                            </div>
+                            <span className="rounded bg-rose-500/20 border border-rose-500/40 px-2 py-0.5 text-[10px] font-bold text-rose-200">
+                              {it.validation_status}
+                            </span>
+                          </div>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="rounded-2xl border border-slate-800 bg-slate-900/90 overflow-hidden">
                 <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h4 className="text-xs font-bold text-white">
-                      Flagged / Non-Member Rows ({bulkBatch.unresolved_count} pending)
+                      Flagged / Unadded Rows ({bulkBatch.unresolved_count} pending)
                     </h4>
                     <p className="text-[11px] text-slate-400">
-                      Edit inline to promote directly to Member, Delete All invalid, or Export to Excel for correction.
+                      Edit inline to add directly, Delete All invalid, or Export to Excel for correction.
                     </p>
                   </div>
                   {bulkBatch.unresolved_count > 0 && (
@@ -571,22 +781,23 @@ export default function VehiclesPage() {
                   )}
                 </div>
 
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-slate-950/70 text-[11px] uppercase text-slate-400 border-b border-slate-800">
+                <div className="max-h-[55vh] overflow-auto">
+                  <table className="w-full min-w-[920px] text-left text-xs">
+                    <thead className="sticky top-0 z-10 bg-slate-950 text-[11px] uppercase text-slate-400 border-b border-slate-800">
                       <tr>
-                        <th className="px-3 py-2.5">Row</th>
-                        <th className="px-3 py-2.5">Plate</th>
-                        <th className="px-3 py-2.5">Member Name</th>
-                        <th className="px-3 py-2.5">Flat</th>
-                        <th className="px-3 py-2.5">Mobile</th>
-                        <th className="px-3 py-2.5">Status / Issue</th>
-                        <th className="px-3 py-2.5 text-right">Edit</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">Row</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">Plate *</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">Member Name</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">Flat *</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">Mobile</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">Status / Issue</th>
+                        <th className="px-3 py-2.5 text-right whitespace-nowrap">Edit</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800">
                       {(bulkBatch.items || [])
                         .filter((it) => !it.resolved)
+                        .slice((bulkPage - 1) * bulkPageSize, bulkPage * bulkPageSize)
                         .map((it) => {
                           const editing = editingItemId === it.id;
                           return (
@@ -655,7 +866,7 @@ export default function VehiclesPage() {
                                 </span>
                                 <div className="text-[11px] text-rose-300 mt-0.5">{it.error_reason}</div>
                               </td>
-                              <td className="px-3 py-2.5 text-right">
+                              <td className="px-3 py-2.5 text-right whitespace-nowrap">
                                 {editing ? (
                                   <div className="inline-flex gap-1.5">
                                     <button
@@ -707,24 +918,240 @@ export default function VehiclesPage() {
                     </tbody>
                   </table>
                 </div>
+
+                <PaginationBar
+                  page={bulkPage}
+                  pageSize={bulkPageSize}
+                  total={(bulkBatch.items || []).filter((it) => !it.resolved).length}
+                  onPageChange={setBulkPage}
+                  onPageSizeChange={(sz) => {
+                    setBulkPageSize(sz);
+                    setBulkPage(1);
+                  }}
+                  itemLabel="flagged rows"
+                />
               </div>
             </>
           )}
         </div>
       )}
 
-      {/* Vehicle Create/Edit Modal */}
+      {/* TAB 4: QUICK CSV / TEXT PASTE UPLOAD (#15, #16) */}
+      {subTab === 'csv' && (
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-white">Quick CSV / Paste Entry Upload</h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Copy &amp; paste columns directly from Excel/Sheets or type lines like <code className="text-emerald-300">gj013ab1234 a-101,</code> (one vehicle per line). Any format of state/central plate is accepted!
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-slate-400">Column Order:</label>
+                <select
+                  value={csvOrder}
+                  onChange={(e) => setCsvOrder(e.target.value)}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                >
+                  <option value="auto">Auto-Detect (Plate &amp; Flat)</option>
+                  <option value="plate_flat">Plate First, Flat Second</option>
+                  <option value="flat_plate">Flat First, Plate Second</option>
+                </select>
+              </div>
+            </div>
+
+            <textarea
+              rows={9}
+              value={csvText}
+              onChange={(e) => setCsvText(e.target.value)}
+              placeholder={`gj013ab1234 a-101,\ngj02cd2345 b-101,\n22BH1234AA c-204`}
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-2 text-xs font-medium text-slate-200 cursor-pointer">
+                  <Upload className="h-3.5 w-3.5" />
+                  Load .csv into Box
+                  <input
+                    type="file"
+                    accept=".csv,.txt"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (!f) return;
+                      const txt = await f.text();
+                      setCsvText(txt);
+                      e.target.value = '';
+                    }}
+                    className="hidden"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setCsvText('')}
+                  className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-400 hover:text-white"
+                >
+                  Clear Text
+                </button>
+              </div>
+
+              <button
+                type="button"
+                disabled={uploadingBulk}
+                onClick={handleTextUpload}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 px-4 py-2 text-xs font-bold text-slate-950"
+              >
+                <Upload className="h-4 w-4" />
+                {uploadingBulk ? 'Processing Lines...' : 'Upload & Add Entries'}
+              </button>
+            </div>
+          </div>
+
+          {bulkMsg && (
+            <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200">
+              {bulkMsg}
+            </div>
+          )}
+
+          {bulkBatch && (bulkBatch.unresolved_count > 0 || bulkBatch.failed_items?.length > 0) && (
+            <div className="rounded-2xl border border-rose-500/40 bg-rose-950/20 p-4 space-y-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-rose-200">
+                <AlertTriangle className="h-4 w-4 text-rose-400" />
+                <span>
+                  Lines Requiring Correction ({bulkBatch.unresolved_count} not added — edit those lines above &amp; click Upload again):
+                </span>
+              </div>
+              <div className="max-h-56 overflow-auto divide-y divide-rose-500/20 text-xs">
+                {(bulkBatch.items || [])
+                  .filter((it) => !it.resolved)
+                  .map((it) => (
+                    <div key={it.id} className="py-1.5 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-mono text-amber-300">Line #{it.row_number}:</span>{' '}
+                        <span className="text-white">{it.raw_plate || '(no plate)'} / {it.flat_number || '(no flat)'}</span>
+                        <span className="text-rose-300 ml-2">— {it.error_reason}</span>
+                      </div>
+                      <span className="rounded bg-rose-500/20 px-2 py-0.5 text-[10px] font-bold text-rose-200">
+                        {it.validation_status}
+                      </span>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Duplicate Plates Acknowledgment Modal (#4: OK hidden until user picks Replace or Skip) */}
+      {bulkBatch?.pending_duplicate_count > 0 && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-amber-500/50 bg-slate-900 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="h-6 w-6 text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <h3 className="text-base font-bold text-white">
+                  {bulkBatch.pending_duplicate_count} Duplicate Plate(s) Found in List
+                </h3>
+                <p className="text-xs text-slate-300 mt-1">
+                  Valid new entries ({bulkBatch.imported_count}/{bulkBatch.total_rows}) were already imported. Choose how to handle plates that already exist in your database:
+                </p>
+              </div>
+            </div>
+
+            <div className="max-h-32 overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs space-y-1">
+              {(bulkBatch.duplicates || []).slice(0, 15).map((d) => (
+                <div key={d.id} className="flex items-center justify-between text-slate-300">
+                  <span className="font-mono font-semibold text-amber-300">{d.raw_plate}</span>
+                  <span>Flat {d.flat_number || '-'} {d.member_name ? `(${d.member_name})` : ''}</span>
+                </div>
+              ))}
+              {(bulkBatch.duplicates || []).length > 15 && (
+                <div className="text-slate-500 text-[11px]">
+                  +{(bulkBatch.duplicates || []).length - 15} more duplicate entries...
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <label
+                className={`flex items-start gap-3 rounded-xl border p-3 cursor-pointer transition ${
+                  dupChoice === 'replace'
+                    ? 'border-emerald-500 bg-emerald-500/15'
+                    : 'border-slate-700 bg-slate-950 hover:border-slate-600'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="dupChoice"
+                  checked={dupChoice === 'replace'}
+                  onChange={() => setDupChoice('replace')}
+                  className="mt-1"
+                />
+                <div>
+                  <div className="text-xs font-bold text-white">Option 1: Replace Existing Entries</div>
+                  <div className="text-[11px] text-slate-400">
+                    Update existing vehicle &amp; flat details with the newly uploaded rows.
+                  </div>
+                </div>
+              </label>
+
+              <label
+                className={`flex items-start gap-3 rounded-xl border p-3 cursor-pointer transition ${
+                  dupChoice === 'skip'
+                    ? 'border-sky-500 bg-sky-500/15'
+                    : 'border-slate-700 bg-slate-950 hover:border-slate-600'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="dupChoice"
+                  checked={dupChoice === 'skip'}
+                  onChange={() => setDupChoice('skip')}
+                  className="mt-1"
+                />
+                <div>
+                  <div className="text-xs font-bold text-white">Option 2: Skip Duplicates</div>
+                  <div className="text-[11px] text-slate-400">
+                    Keep existing vehicles unchanged and ignore these duplicate rows.
+                  </div>
+                </div>
+              </label>
+            </div>
+
+            {dupChoice && (
+              <div className="flex justify-end pt-2">
+                <button
+                  type="button"
+                  disabled={resolvingDup}
+                  onClick={handleResolveDuplicates}
+                  className="rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 px-5 py-2 text-xs font-bold text-slate-950"
+                >
+                  {resolvingDup ? 'Applying...' : 'OK — Confirm Choice'}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Vehicle Create/Edit Modal (#14: only Number Plate & Flat Number required) */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-base font-bold text-white">
-                {editingId ? 'Edit Vehicle Mapping' : 'Add & Map Vehicle to Resident'}
+                {editingId ? 'Edit Vehicle Mapping' : 'Add & Map Vehicle'}
               </h3>
               <button type="button" onClick={() => setModalOpen(false)} className="text-slate-400 hover:text-white">
                 <X className="h-5 w-5" />
               </button>
             </div>
+            {modalError && (
+              <div className="mb-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                {modalError}
+              </div>
+            )}
             <form onSubmit={handleSaveVehicle} className="space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -734,12 +1161,12 @@ export default function VehiclesPage() {
                     required
                     value={form.plate_number}
                     onChange={(e) => setForm({ ...form, plate_number: e.target.value })}
-                    placeholder="MH12AB1234"
+                    placeholder="e.g. GJ01AB1234 or 22BH1234AA"
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white font-mono uppercase"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-300 mb-1">Link Existing Resident</label>
+                  <label className="block text-xs text-slate-300 mb-1">Link Existing Resident (Optional)</label>
                   <select
                     value={form.resident_id}
                     onChange={(e) => {
@@ -750,9 +1177,9 @@ export default function VehiclesPage() {
                         resident_id: rid,
                         ...(found
                           ? {
-                              owner_name: found.name,
-                              flat_number: found.flat_number,
-                              mobile_number: found.mobile_number,
+                              owner_name: found.name || '',
+                              flat_number: found.flat_number || form.flat_number,
+                              mobile_number: found.mobile_number || '',
                               email: found.email || '',
                             }
                           : {}),
@@ -760,58 +1187,58 @@ export default function VehiclesPage() {
                     }}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                   >
-                    <option value="">-- Enter Resident Details Below --</option>
+                    <option value="">-- Enter Flat &amp; Optional Details Below --</option>
                     {residents.map((r) => (
                       <option key={r.id} value={r.id}>
-                        {r.flat_number} — {r.name} ({r.mobile_number})
+                        {r.flat_number ? `Flat ${r.flat_number} — ` : ''}{r.name}{r.mobile_number ? ` (${r.mobile_number})` : ''}
                       </option>
                     ))}
                   </select>
                 </div>
               </div>
-              {!form.resident_id && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs text-slate-300 mb-1">Member Name *</label>
-                    <input
-                      type="text"
-                      required
-                      value={form.owner_name}
-                      onChange={(e) => setForm({ ...form, owner_name: e.target.value })}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-300 mb-1">Flat Number *</label>
-                    <input
-                      type="text"
-                      required
-                      value={form.flat_number}
-                      onChange={(e) => setForm({ ...form, flat_number: e.target.value })}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-300 mb-1">Mobile Number *</label>
-                    <input
-                      type="text"
-                      required
-                      value={form.mobile_number}
-                      onChange={(e) => setForm({ ...form, mobile_number: e.target.value })}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-300 mb-1">Email</label>
-                    <input
-                      type="email"
-                      value={form.email}
-                      onChange={(e) => setForm({ ...form, email: e.target.value })}
-                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                    />
-                  </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Flat Number *</label>
+                  <input
+                    type="text"
+                    required={!form.resident_id}
+                    value={form.flat_number}
+                    onChange={(e) => setForm({ ...form, flat_number: e.target.value })}
+                    placeholder="A-101"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
                 </div>
-              )}
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Member Name (Optional)</label>
+                  <input
+                    type="text"
+                    value={form.owner_name}
+                    onChange={(e) => setForm({ ...form, owner_name: e.target.value })}
+                    placeholder="Defaults to Flat if blank"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Mobile Number (Optional)</label>
+                  <input
+                    type="text"
+                    value={form.mobile_number}
+                    onChange={(e) => setForm({ ...form, mobile_number: e.target.value })}
+                    placeholder="Optional"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Email (Optional)</label>
+                  <input
+                    type="email"
+                    value={form.email}
+                    onChange={(e) => setForm({ ...form, email: e.target.value })}
+                    placeholder="Optional"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  />
+                </div>
+              </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs text-slate-300 mb-1">Vehicle Type</label>
@@ -857,10 +1284,10 @@ export default function VehiclesPage() {
         </div>
       )}
 
-      {/* Resident Profile Modal */}
+      {/* Resident Profile Modal (#14: Full Name & Vehicle Number required; rest optional) */}
       {resModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-base font-bold text-white">
                 {editingResId ? 'Edit Resident Profile' : 'Create Resident Profile'}
@@ -869,6 +1296,11 @@ export default function VehiclesPage() {
                 <X className="h-5 w-5" />
               </button>
             </div>
+            {modalError && (
+              <div className="mb-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                {modalError}
+              </div>
+            )}
             <form onSubmit={handleSaveResident} className="space-y-3">
               <div>
                 <label className="block text-xs text-slate-300 mb-1">Full Name *</label>
@@ -880,30 +1312,58 @@ export default function VehiclesPage() {
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                 />
               </div>
+              {!editingResId && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">Vehicle / Plate Number *</label>
+                    <input
+                      type="text"
+                      required
+                      value={resForm.plate_number}
+                      onChange={(e) => setResForm({ ...resForm, plate_number: e.target.value })}
+                      placeholder="GJ01AB1234"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white font-mono uppercase"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">Vehicle Type</label>
+                    <select
+                      value={resForm.vehicle_type}
+                      onChange={(e) => setResForm({ ...resForm, vehicle_type: e.target.value })}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    >
+                      <option value="4-Wheeler">4-Wheeler</option>
+                      <option value="2-Wheeler">2-Wheeler</option>
+                      <option value="3-Wheeler">3-Wheeler</option>
+                      <option value="Heavy Vehicle">Heavy Vehicle</option>
+                    </select>
+                  </div>
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs text-slate-300 mb-1">Flat Number *</label>
+                  <label className="block text-xs text-slate-300 mb-1">Flat Number (Optional)</label>
                   <input
                     type="text"
-                    required
                     value={resForm.flat_number}
                     onChange={(e) => setResForm({ ...resForm, flat_number: e.target.value })}
+                    placeholder="e.g. A-101"
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-300 mb-1">Mobile Number *</label>
+                  <label className="block text-xs text-slate-300 mb-1">Mobile Number (Optional)</label>
                   <input
                     type="text"
-                    required
                     value={resForm.mobile_number}
                     onChange={(e) => setResForm({ ...resForm, mobile_number: e.target.value })}
+                    placeholder="Optional"
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                   />
                 </div>
               </div>
               <div>
-                <label className="block text-xs text-slate-300 mb-1">Email</label>
+                <label className="block text-xs text-slate-300 mb-1">Email (Optional)</label>
                 <input
                   type="email"
                   value={resForm.email}
@@ -918,7 +1378,7 @@ export default function VehiclesPage() {
                     type="text"
                     value={resForm.app_username}
                     onChange={(e) => setResForm({ ...resForm, app_username: e.target.value })}
-                    placeholder="Defaults to mobile"
+                    placeholder="Auto if mobile blank"
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                   />
                 </div>

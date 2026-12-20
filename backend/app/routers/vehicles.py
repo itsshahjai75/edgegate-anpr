@@ -69,32 +69,38 @@ def create_vehicle(
         if not res:
             raise HTTPException(status_code=404, detail="Resident profile not found")
         data["owner_name"] = res.name
-        data["flat_number"] = res.flat_number
-        data["mobile_number"] = res.mobile_number
-        data["email"] = res.email
+        data["flat_number"] = (data.get("flat_number") or res.flat_number or "").strip() or None
+        data["mobile_number"] = (data.get("mobile_number") or res.mobile_number or "").strip() or None
+        data["email"] = (data.get("email") or res.email or "").strip() or None
+        if not data.get("flat_number"):
+            raise HTTPException(status_code=400, detail="Flat Number is required for vehicle entry.")
     else:
-        if not (data.get("owner_name") or "").strip():
-            raise HTTPException(status_code=400, detail="owner_name or resident_id is required")
-        # Auto-link/create resident profile when flat_number + mobile_number are supplied
-        if data.get("flat_number") and data.get("mobile_number"):
-            existing_res = (
-                db.query(ResidentProfile)
-                .filter(
-                    ResidentProfile.flat_number == data["flat_number"].strip(),
-                    ResidentProfile.mobile_number == data["mobile_number"].strip(),
-                )
-                .first()
+        flat_val = (data.get("flat_number") or "").strip()
+        if not flat_val:
+            raise HTTPException(status_code=400, detail="Flat Number and Number Plate are required for vehicle entry.")
+        data["flat_number"] = flat_val
+        owner_val = (data.get("owner_name") or "").strip() or f"Flat {flat_val}"
+        data["owner_name"] = owner_val
+        mob_val = (data.get("mobile_number") or "").strip()
+        data["mobile_number"] = mob_val or None
+        data["email"] = (data.get("email") or "").strip() or None
+        # Auto-link/create resident profile safely without duplicate app_username conflicts
+        res_query = db.query(ResidentProfile).filter(ResidentProfile.flat_number == flat_val)
+        existing_res = (
+            res_query.filter(ResidentProfile.mobile_number == mob_val).first()
+            if mob_val
+            else res_query.first()
+        )
+        if existing_res is None:
+            existing_res = ResidentProfile(
+                name=owner_val,
+                flat_number=flat_val,
+                mobile_number=mob_val,
+                email=data["email"],
             )
-            if existing_res is None:
-                existing_res = ResidentProfile(
-                    name=data["owner_name"].strip(),
-                    flat_number=data["flat_number"].strip(),
-                    mobile_number=data["mobile_number"].strip(),
-                    email=(data.get("email") or "").strip() or None,
-                )
-                db.add(existing_res)
-                db.flush()
-            data["resident_id"] = existing_res.id
+            db.add(existing_res)
+            db.flush()
+        data["resident_id"] = existing_res.id
 
     syntax_ok, _, _ = validate_plate_syntax(data["plate_number"])
     data["plate_syntax_valid"] = syntax_ok

@@ -1,27 +1,30 @@
-"""Bulk Excel Vehicle & Resident Import: Template Download, Validation, Inline Fix & Export."""
+"""Bulk Excel & CSV/Text Vehicle/Resident Import: Template Download, Partial Import, Duplicate Replace/Skip & Export."""
 
 from __future__ import annotations
 
+import csv
 import io
 import re
-from typing import Optional
+from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import BulkUploadBatch, BulkUploadItem, ResidentProfile, User, Vehicle
+from app.models import AuditLog, BulkUploadBatch, BulkUploadItem, ResidentProfile, User, Vehicle
 from app.schemas import normalize_plate_text, validate_plate_syntax
 from app.security import get_current_user, get_current_user_media, hash_password
+from app.services.trace_logger import trace_logger
 
 
-router = APIRouter(prefix="/api/vehicles/bulk", tags=["Bulk Excel Import"])
+router = APIRouter(prefix="/api/vehicles/bulk", tags=["Bulk Excel & CSV Import"])
 
-MOBILE_RE = re.compile(r"^\+?\d[\d\s\-]{6,16}$")
+MOBILE_RE = re.compile(r"^\+?\d[\d\s\-]{5,18}$")
+LOOKS_LIKE_PLATE_RE = re.compile(r"^[A-Z0-9\-\s]{4,24}$")
 
 
 class BulkItemUpdateRequest(BaseModel):
@@ -31,6 +34,16 @@ class BulkItemUpdateRequest(BaseModel):
     mobile_number: Optional[str] = None
     email: Optional[str] = None
     vehicle_type: Optional[str] = None
+
+
+class BulkTextUploadRequest(BaseModel):
+    text: str = Field(..., min_length=1)
+    column_order: Literal["auto", "plate_flat", "flat_plate"] = "auto"
+    duplicate_action: Literal["ask", "replace", "skip"] = "ask"
+
+
+class ResolveDuplicatesRequest(BaseModel):
+    action: Literal["replace", "skip"]
 
 
 def _serialize_item(item: BulkUploadItem) -> dict:
@@ -52,25 +65,57 @@ def _serialize_item(item: BulkUploadItem) -> dict:
     }
 
 
-def _serialize_batch(batch: BulkUploadBatch) -> dict:
+def _serialize_batch(batch: BulkUploadBatch, *, replaced_count: int = 0, skipped_count: int = 0) -> dict:
     items = [i for i in batch.items]
     unresolved = [i for i in items if not i.resolved and i.validation_status != "VALID_MEMBER"]
+    duplicates_pending = [
+        _serialize_item(i)
+        for i in items
+        if i.validation_status == "DUPLICATE" and not i.resolved
+    ]
+    failed_items = [
+        _serialize_item(i)
+        for i in items
+        if not i.resolved and i.validation_status != "VALID_MEMBER"
+    ]
     return {
         "id": batch.id,
         "filename": batch.filename,
         "total_rows": batch.total_rows,
         "imported_count": batch.imported_count,
+        "replaced_count": replaced_count,
+        "skipped_count": skipped_count,
         "duplicate_count": batch.duplicate_count,
+        "pending_duplicate_count": len(duplicates_pending),
         "invalid_syntax_count": batch.invalid_syntax_count,
         "missing_fields_count": batch.missing_fields_count,
         "unresolved_count": len(unresolved),
         "uploaded_by": batch.uploaded_by,
         "created_at": batch.created_at.isoformat(),
+        "message": (
+            f"{batch.imported_count}/{batch.total_rows} entries added successfully"
+            + (f"; {len(unresolved)} row(s) need attention." if unresolved else ".")
+        ),
         "items": [_serialize_item(i) for i in items],
+        "failed_items": failed_items,
+        "duplicates": duplicates_pending,
     }
 
 
-def _create_member_and_vehicle(
+def _pick_unique_username(db: Session, base: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_.\-]", "", (base or "").strip()) or "resident"
+    cand = clean
+    idx = 1
+    while (
+        db.query(ResidentProfile.id).filter(ResidentProfile.app_username == cand).first() is not None
+        or db.query(User.id).filter(User.username == cand).first() is not None
+    ):
+        idx += 1
+        cand = f"{clean}_{idx}"
+    return cand
+
+
+def _create_or_update_member_and_vehicle(
     db: Session,
     *,
     norm_plate: str,
@@ -79,50 +124,96 @@ def _create_member_and_vehicle(
     mobile_number: str,
     email: Optional[str],
     vehicle_type: str,
-) -> None:
-    res = (
-        db.query(ResidentProfile)
-        .filter(
-            ResidentProfile.flat_number == flat_number,
-            ResidentProfile.mobile_number == mobile_number,
+    replace_existing: bool = False,
+) -> bool:
+    """Create or safely update Vehicle + ResidentProfile without UNIQUE constraint crashes."""
+    clean_flat = (flat_number or "").strip()
+    clean_mobile = (mobile_number or "").strip()
+    clean_name = (member_name or "").strip() or f"Flat {clean_flat}"
+    clean_email = (email or "").strip() or None
+    clean_type = (vehicle_type or "").strip() or "Car"
+
+    res: Optional[ResidentProfile] = None
+    if clean_mobile:
+        res = (
+            db.query(ResidentProfile)
+            .filter(
+                ResidentProfile.flat_number == clean_flat,
+                ResidentProfile.mobile_number == clean_mobile,
+            )
+            .first()
         )
-        .first()
-    )
     if res is None:
+        res = (
+            db.query(ResidentProfile)
+            .filter(
+                ResidentProfile.flat_number == clean_flat,
+                ResidentProfile.name == clean_name,
+            )
+            .first()
+        )
+
+    if res is None:
+        uniq_username = _pick_unique_username(
+            db, clean_mobile or norm_plate or f"flat_{clean_flat}"
+        )
         res = ResidentProfile(
-            name=member_name,
-            flat_number=flat_number,
-            mobile_number=mobile_number,
-            email=email or None,
-            app_username=mobile_number,
+            name=clean_name,
+            flat_number=clean_flat,
+            mobile_number=clean_mobile,
+            email=clean_email,
+            app_username=uniq_username,
             is_active=True,
         )
         db.add(res)
         db.flush()
-        existing_user = db.query(User).filter(User.username == mobile_number).first()
-        if existing_user is None:
-            db.add(
-                User(
-                    username=mobile_number,
-                    hashed_password=hash_password("1234"),
-                    role="resident",
-                    resident_id=res.id,
-                    is_active=True,
-                )
+        db.add(
+            User(
+                username=uniq_username,
+                hashed_password=hash_password("1234"),
+                role="resident",
+                resident_id=res.id,
+                is_active=True,
             )
-    veh = Vehicle(
-        plate_number=norm_plate,
-        owner_name=res.name,
-        resident_id=res.id,
-        flat_number=res.flat_number,
-        mobile_number=res.mobile_number,
-        email=res.email,
-        vehicle_type=vehicle_type or "Car",
-        is_member=True,
-        plate_syntax_valid=True,
-        is_active=True,
+        )
+    else:
+        if member_name.strip():
+            res.name = clean_name
+        if clean_mobile and not res.mobile_number:
+            res.mobile_number = clean_mobile
+        if clean_email:
+            res.email = clean_email
+
+    existing_veh = db.query(Vehicle).filter(Vehicle.plate_number == norm_plate).first()
+    if existing_veh is not None:
+        if not replace_existing:
+            return False
+        existing_veh.owner_name = res.name
+        existing_veh.resident_id = res.id
+        existing_veh.flat_number = clean_flat
+        existing_veh.mobile_number = clean_mobile or existing_veh.mobile_number
+        existing_veh.email = clean_email or existing_veh.email
+        existing_veh.vehicle_type = clean_type
+        existing_veh.is_member = True
+        existing_veh.is_active = True
+        existing_veh.plate_syntax_valid = True
+        return True
+
+    db.add(
+        Vehicle(
+            plate_number=norm_plate,
+            owner_name=res.name,
+            resident_id=res.id,
+            flat_number=clean_flat,
+            mobile_number=clean_mobile or None,
+            email=clean_email,
+            vehicle_type=clean_type,
+            is_member=True,
+            plate_syntax_valid=True,
+            is_active=True,
+        )
     )
-    db.add(veh)
+    return True
 
 
 def _validate_row(
@@ -134,37 +225,247 @@ def _validate_row(
     mobile_number: str,
     email: str,
 ) -> tuple[str, str, str]:
-    """Return (validation_status, normalized_plate, error_reason)."""
+    """Validate row requiring ONLY Plate Number & Flat Number (all other fields optional)."""
     missing = []
-    if not raw_plate:
+    if not (raw_plate or "").strip():
         missing.append("Plate Number")
-    if not member_name:
-        missing.append("Member Name")
-    if not flat_number:
+    if not (flat_number or "").strip():
         missing.append("Flat Number")
-    if not mobile_number:
-        missing.append("Mobile Number")
     if missing:
-        return "MISSING_FIELDS", normalize_plate_text(raw_plate), f"Missing: {', '.join(missing)}"
+        return (
+            "MISSING_FIELDS",
+            normalize_plate_text(raw_plate),
+            f"Missing required field(s): {', '.join(missing)} "
+            f"(plate='{raw_plate or '-'}', flat='{flat_number or '-'}')",
+        )
 
     syntax_ok, norm_plate, syntax_err = validate_plate_syntax(raw_plate)
     if not syntax_ok:
         return "INVALID_SYNTAX", norm_plate, syntax_err
 
-    if not MOBILE_RE.match(mobile_number):
-        return "INVALID_SYNTAX", norm_plate, "Invalid mobile number format"
+    clean_mobile = (mobile_number or "").strip()
+    if clean_mobile and not MOBILE_RE.match(clean_mobile):
+        return (
+            "INVALID_SYNTAX",
+            norm_plate,
+            f"Plate {norm_plate} ({member_name or flat_number}): Invalid mobile number '{clean_mobile}' (expected digits, optional + or -)",
+        )
 
-    if email and ("@" not in email or "." not in email.split("@")[-1]):
-        return "INVALID_SYNTAX", norm_plate, "Invalid email format"
+    clean_email = (email or "").strip()
+    if clean_email and ("@" not in clean_email or "." not in clean_email.split("@")[-1]):
+        return (
+            "INVALID_SYNTAX",
+            norm_plate,
+            f"Plate {norm_plate} ({member_name or flat_number}): Invalid email format '{clean_email}'",
+        )
 
     if norm_plate in seen_plates:
-        return "DUPLICATE", norm_plate, f"Duplicate plate '{norm_plate}' inside uploaded Excel file"
+        return (
+            "DUPLICATE",
+            norm_plate,
+            f"Plate '{norm_plate}' appears more than once in this uploaded sheet",
+        )
 
     exists_db = db.query(Vehicle.id).filter(Vehicle.plate_number == norm_plate).first()
     if exists_db:
-        return "DUPLICATE", norm_plate, f"Plate '{norm_plate}' already exists in database"
+        return (
+            "DUPLICATE",
+            norm_plate,
+            f"Plate '{norm_plate}' is already registered in the system",
+        )
 
     return "VALID_MEMBER", norm_plate, ""
+
+
+def _process_parsed_rows(
+    db: Session,
+    *,
+    filename: str,
+    username: str,
+    parsed_rows: list[dict[str, Any]],
+    duplicate_action: str = "ask",
+) -> dict:
+    """Validate and partially import every valid row, preserving bad rows in BulkUploadBatch."""
+    batch = BulkUploadBatch(
+        filename=filename,
+        uploaded_by=username,
+    )
+    db.add(batch)
+    db.flush()
+
+    seen_plates: set[str] = set()
+    imported_count = 0
+    replaced_count = 0
+    skipped_count = 0
+    dup_count = 0
+    syntax_count = 0
+    missing_count = 0
+    total_rows = 0
+
+    for entry in parsed_rows:
+        row_idx = int(entry["row_number"])
+        raw_plate = str(entry.get("raw_plate") or "").strip()
+        member_name = str(entry.get("member_name") or "").strip()
+        flat_number = str(entry.get("flat_number") or "").strip()
+        mobile_number = str(entry.get("mobile_number") or "").strip()
+        email = str(entry.get("email") or "").strip()
+        vehicle_type = str(entry.get("vehicle_type") or "").strip() or "Car"
+
+        if not any([raw_plate, member_name, flat_number, mobile_number, email]):
+            continue
+
+        total_rows += 1
+        v_status, norm_plate, reason = _validate_row(
+            db, seen_plates, raw_plate, member_name, flat_number, mobile_number, email
+        )
+        in_sheet_dup = norm_plate in seen_plates
+        if norm_plate:
+            seen_plates.add(norm_plate)
+
+        if v_status == "DUPLICATE" and not in_sheet_dup and duplicate_action in ("replace", "skip"):
+            if duplicate_action == "replace":
+                try:
+                    with db.begin_nested():
+                        _create_or_update_member_and_vehicle(
+                            db,
+                            norm_plate=norm_plate,
+                            member_name=member_name,
+                            flat_number=flat_number,
+                            mobile_number=mobile_number,
+                            email=email,
+                            vehicle_type=vehicle_type,
+                            replace_existing=True,
+                        )
+                    replaced_count += 1
+                    imported_count += 1
+                    db.add(
+                        BulkUploadItem(
+                            batch_id=batch.id,
+                            row_number=row_idx,
+                            raw_plate=raw_plate,
+                            normalized_plate=norm_plate,
+                            member_name=member_name,
+                            flat_number=flat_number,
+                            mobile_number=mobile_number,
+                            email=email or None,
+                            vehicle_type=vehicle_type,
+                            validation_status="VALID_MEMBER",
+                            error_reason="",
+                            is_non_member=False,
+                            resolved=True,
+                        )
+                    )
+                    continue
+                except Exception as exc:
+                    v_status = "INVALID_SYNTAX"
+                    reason = f"Failed replacing plate '{norm_plate}': {exc}"
+            else:
+                skipped_count += 1
+                dup_count += 1
+                db.add(
+                    BulkUploadItem(
+                        batch_id=batch.id,
+                        row_number=row_idx,
+                        raw_plate=raw_plate,
+                        normalized_plate=norm_plate,
+                        member_name=member_name,
+                        flat_number=flat_number,
+                        mobile_number=mobile_number,
+                        email=email or None,
+                        vehicle_type=vehicle_type,
+                        validation_status="SKIPPED_DUPLICATE",
+                        error_reason=f"Skipped duplicate plate '{norm_plate}'",
+                        is_non_member=False,
+                        resolved=True,
+                    )
+                )
+                continue
+
+        if v_status == "VALID_MEMBER":
+            try:
+                with db.begin_nested():
+                    _create_or_update_member_and_vehicle(
+                        db,
+                        norm_plate=norm_plate,
+                        member_name=member_name,
+                        flat_number=flat_number,
+                        mobile_number=mobile_number,
+                        email=email,
+                        vehicle_type=vehicle_type,
+                        replace_existing=False,
+                    )
+                imported_count += 1
+                db.add(
+                    BulkUploadItem(
+                        batch_id=batch.id,
+                        row_number=row_idx,
+                        raw_plate=raw_plate,
+                        normalized_plate=norm_plate,
+                        member_name=member_name,
+                        flat_number=flat_number,
+                        mobile_number=mobile_number,
+                        email=email or None,
+                        vehicle_type=vehicle_type,
+                        validation_status="VALID_MEMBER",
+                        error_reason="",
+                        is_non_member=False,
+                        resolved=True,
+                    )
+                )
+                continue
+            except Exception as exc:
+                v_status = "INVALID_SYNTAX"
+                reason = f"Could not save plate '{norm_plate}': {exc}"
+
+        if v_status == "DUPLICATE":
+            dup_count += 1
+        elif v_status == "INVALID_SYNTAX":
+            syntax_count += 1
+        else:
+            missing_count += 1
+
+        db.add(
+            BulkUploadItem(
+                batch_id=batch.id,
+                row_number=row_idx,
+                raw_plate=raw_plate,
+                normalized_plate=norm_plate,
+                member_name=member_name,
+                flat_number=flat_number,
+                mobile_number=mobile_number,
+                email=email or None,
+                vehicle_type=vehicle_type,
+                validation_status=v_status,
+                error_reason=reason,
+                is_non_member=True,
+                resolved=False,
+            )
+        )
+
+    batch.total_rows = total_rows
+    batch.imported_count = imported_count
+    batch.duplicate_count = dup_count
+    batch.invalid_syntax_count = syntax_count
+    batch.missing_fields_count = missing_count
+
+    db.add(
+        AuditLog(
+            username=username,
+            action="BULK_UPLOAD",
+            details=(
+                f"File='{filename}' total={total_rows} imported={imported_count} "
+                f"duplicates={dup_count} invalid={syntax_count} missing={missing_count}"
+            ),
+        )
+    )
+    db.commit()
+    db.refresh(batch)
+    trace_logger.log(
+        "BULK_IMPORT",
+        f"User='{username}' file='{filename}' imported={imported_count}/{total_rows} "
+        f"duplicates={dup_count} invalid={syntax_count} missing={missing_count}",
+    )
+    return _serialize_batch(batch, replaced_count=replaced_count, skipped_count=skipped_count)
 
 
 @router.get("/template")
@@ -174,12 +475,12 @@ def download_bulk_excel_template(_user=Depends(get_current_user_media)) -> Strea
     ws = wb.active
     ws.title = "Vehicle_Bulk_Template"
     headers = [
-        "Plate Number",
-        "Member Name",
-        "Flat Number",
-        "Mobile Number",
-        "Email",
-        "Vehicle Type",
+        "Plate Number *",
+        "Member Name (Optional)",
+        "Flat Number *",
+        "Mobile Number (Optional)",
+        "Email (Optional)",
+        "Vehicle Type (Optional)",
     ]
     ws.append(headers)
     fill = PatternFill(start_color="065F46", end_color="065F46", fill_type="solid")
@@ -189,19 +490,19 @@ def download_bulk_excel_template(_user=Depends(get_current_user_media)) -> Strea
         c.fill = fill
         c.font = font
 
-    ws.append(["MH12AB1234", "Rahul Sharma", "A-101", "9876543210", "rahul@example.com", "Car"])
-    ws.append(["DL3CAB5678", "Priya Patel", "B-402", "9822011223", "priya@example.com", "SUV"])
+    ws.append(["MH12AB1234", "Rahul Sharma", "A-101", "9876543210", "rahul@example.com", "4-Wheeler"])
+    ws.append(["GJ01BK2020", "", "B-402", "", "", "2-Wheeler"])
 
     for col in ws.columns:
         max_len = max((len(str(c.value or "")) for c in col), default=14)
-        ws.column_dimensions[col[0].column_letter].width = max(max_len + 4, 18)
+        ws.column_dimensions[col[0].column_letter].width = max(max_len + 4, 22)
 
     guide = wb.create_sheet("Instructions")
-    guide.append(["EdgeGate ANPR Bulk Vehicle Upload Guide"])
-    guide.append(["1. Keep the exact header columns on row 1 of sheet 'Vehicle_Bulk_Template'."])
-    guide.append(["2. Plate Number must follow standard format without special symbols (e.g., MH12AB1234)."])
-    guide.append(["3. Member Name, Flat Number, and Mobile Number are mandatory to link the Resident App."])
-    guide.append(["4. Duplicate, malformed, or incomplete rows are flagged as Non-Member for manual review or export."])
+    guide.append(["EdgeGate ANPR Bulk Vehicle & Member Import Guide"])
+    guide.append(["1. Only Plate Number and Flat Number are mandatory. All other columns are optional."])
+    guide.append(["2. Any alphanumeric central, state, BH, or custom number plate format is supported."])
+    guide.append(["3. Valid entries import immediately even if some rows have errors; bad rows are listed clearly for review."])
+    guide.append(["4. Duplicates prompt you to either Replace existing records or Skip them."])
 
     buf = io.BytesIO()
     wb.save(buf)
@@ -216,20 +517,48 @@ def download_bulk_excel_template(_user=Depends(get_current_user_media)) -> Strea
 @router.post("/upload")
 async def upload_bulk_excel(
     file: UploadFile = File(...),
+    duplicate_action: Literal["ask", "replace", "skip"] = Query(default="ask"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Upload Excel bulk sheet, import valid members, and track duplicates/invalid rows."""
+    """Upload Excel (.xlsx/.xlsm) or CSV bulk sheet, partially import valid rows, and return itemized issues."""
     raw_bytes = await file.read()
-    try:
-        wb = load_workbook(io.BytesIO(raw_bytes), data_only=True)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid Excel (.xlsx) file: {exc}") from exc
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-    ws = wb.active
-    rows_iter = list(ws.iter_rows(values_only=True))
+    fname = (file.filename or "bulk_upload.xlsx").strip()
+    lower_name = fname.lower()
+    rows_iter: list[tuple[Any, ...]] = []
+
+    if lower_name.endswith(".csv"):
+        try:
+            text_data = raw_bytes.decode("utf-8-sig", errors="replace")
+            reader = csv.reader(io.StringIO(text_data))
+            rows_iter = [tuple(r) for r in reader]
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Could not read CSV file: {exc}") from exc
+    else:
+        try:
+            wb = load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=True)
+            ws = wb.active
+            if ws is None:
+                raise ValueError("Workbook has no active worksheet")
+            rows_iter = [tuple(r) for r in ws.iter_rows(values_only=True)]
+            wb.close()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Could not open '{fname}' as an Excel (.xlsx) or CSV file. "
+                    f"Please save as .xlsx or .csv and retry. ({exc})"
+                ),
+            ) from exc
+
     if len(rows_iter) < 2:
-        raise HTTPException(status_code=400, detail="Excel sheet contains no data rows")
+        raise HTTPException(
+            status_code=400,
+            detail="Sheet contains no data rows below the header. Please add at least 1 vehicle row.",
+        )
 
     raw_headers = [str(h or "").strip().lower() for h in rows_iter[0]]
 
@@ -240,119 +569,186 @@ async def upload_bulk_excel(
                     return idx
         return None
 
-    col_plate = find_col("plate", "vehicle no", "number")
-    col_name = find_col("member", "owner", "name")
-    col_flat = find_col("flat", "unit", "house", "apt")
-    col_mobile = find_col("mobile", "phone", "contact")
+    col_plate = find_col("plate", "vehicle no", "veh", "reg", "number")
+    col_name = find_col("member", "owner", "name", "resident")
+    col_flat = find_col("flat", "unit", "house", "apt", "block")
+    col_mobile = find_col("mobile", "phone", "contact", "tel")
     col_email = find_col("email", "mail")
-    col_type = find_col("type")
+    col_type = find_col("type", "wheeler")
 
-    if col_plate is None:
-        col_plate, col_name, col_flat, col_mobile, col_email, col_type = 0, 1, 2, 3, 4, 5
+    if col_plate is None and col_flat is None:
+        if len(raw_headers) == 2:
+            col_plate, col_flat = 0, 1
+            col_name = col_mobile = col_email = col_type = None
+        else:
+            col_plate, col_name, col_flat, col_mobile, col_email, col_type = 0, 1, 2, 3, 4, 5
 
-    batch = BulkUploadBatch(
-        filename=file.filename or "bulk_upload.xlsx",
-        uploaded_by=current_user.username,
-    )
-    db.add(batch)
-    db.flush()
+    def cell_str(row_vals: tuple[Any, ...], idx: Optional[int]) -> str:
+        if idx is None or idx >= len(row_vals) or row_vals[idx] is None:
+            return ""
+        val = row_vals[idx]
+        if isinstance(val, float) and val.is_integer():
+            return str(int(val))
+        return str(val).strip()
 
-    seen_plates: set[str] = set()
-    imported_count = 0
-    dup_count = 0
-    syntax_count = 0
-    missing_count = 0
-    total_rows = 0
-
+    parsed_rows: list[dict[str, Any]] = []
     for row_idx, row_vals in enumerate(rows_iter[1:], start=2):
-        def cell_str(idx: Optional[int]) -> str:
-            if idx is None or idx >= len(row_vals) or row_vals[idx] is None:
-                return ""
-            val = row_vals[idx]
-            if isinstance(val, float) and val.is_integer():
-                return str(int(val))
-            return str(val).strip()
+        parsed_rows.append(
+            {
+                "row_number": row_idx,
+                "raw_plate": cell_str(row_vals, col_plate),
+                "member_name": cell_str(row_vals, col_name),
+                "flat_number": cell_str(row_vals, col_flat),
+                "mobile_number": cell_str(row_vals, col_mobile),
+                "email": cell_str(row_vals, col_email),
+                "vehicle_type": cell_str(row_vals, col_type) or "Car",
+            }
+        )
 
-        raw_plate = cell_str(col_plate)
-        member_name = cell_str(col_name)
-        flat_number = cell_str(col_flat)
-        mobile_number = cell_str(col_mobile)
-        email = cell_str(col_email)
-        vehicle_type = cell_str(col_type) or "Car"
+    return _process_parsed_rows(
+        db,
+        filename=fname,
+        username=current_user.username,
+        parsed_rows=parsed_rows,
+        duplicate_action=duplicate_action,
+    )
 
-        # Skip completely blank trailing Excel rows
-        if not any([raw_plate, member_name, flat_number, mobile_number, email]):
+
+@router.post("/text-upload")
+def upload_bulk_text_csv(
+    payload: BulkTextUploadRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Quick copy-paste CSV/text upload (e.g., 'gj013ab1234 a-101,' or 'plate, flat, name, mobile')."""
+    lines = payload.text.replace("\r\n", "\n").split("\n")
+    parsed_rows: list[dict[str, Any]] = []
+
+    for line_no, raw_line in enumerate(lines, start=1):
+        cleaned_line = raw_line.strip().rstrip(",").strip()
+        if not cleaned_line:
+            continue
+        # Skip optional header line
+        low = cleaned_line.lower()
+        if line_no == 1 and ("plate" in low or "flat" in low) and not any(c.isdigit() for c in low):
             continue
 
-        total_rows += 1
-        v_status, norm_plate, reason = _validate_row(
-            db, seen_plates, raw_plate, member_name, flat_number, mobile_number, email
-        )
-        if norm_plate:
-            seen_plates.add(norm_plate)
-
-        if v_status == "VALID_MEMBER":
-            _create_member_and_vehicle(
-                db,
-                norm_plate=norm_plate,
-                member_name=member_name,
-                flat_number=flat_number,
-                mobile_number=mobile_number,
-                email=email,
-                vehicle_type=vehicle_type,
-            )
-            imported_count += 1
-            db.add(
-                BulkUploadItem(
-                    batch_id=batch.id,
-                    row_number=row_idx,
-                    raw_plate=raw_plate,
-                    normalized_plate=norm_plate,
-                    member_name=member_name,
-                    flat_number=flat_number,
-                    mobile_number=mobile_number,
-                    email=email or None,
-                    vehicle_type=vehicle_type,
-                    validation_status="VALID_MEMBER",
-                    error_reason="",
-                    is_non_member=False,
-                    resolved=True,
-                )
-            )
+        if "," in cleaned_line:
+            parts = [p.strip() for p in cleaned_line.split(",")]
+        elif "\t" in cleaned_line:
+            parts = [p.strip() for p in cleaned_line.split("\t")]
         else:
-            if v_status == "DUPLICATE":
-                dup_count += 1
-            elif v_status == "INVALID_SYNTAX":
-                syntax_count += 1
+            parts = [p.strip() for p in cleaned_line.split()]
+
+        p0 = parts[0] if len(parts) >= 1 else ""
+        p1 = parts[1] if len(parts) >= 2 else ""
+        p2 = parts[2] if len(parts) >= 3 else ""
+        p3 = parts[3] if len(parts) >= 4 else ""
+        p4 = parts[4] if len(parts) >= 5 else ""
+
+        if payload.column_order == "flat_plate":
+            raw_flat, raw_plate = p0, p1
+        elif payload.column_order == "plate_flat":
+            raw_plate, raw_flat = p0, p1
+        else:
+            # Auto-detect whether col1 or col2 is the license plate
+            p0_clean = normalize_plate_text(p0)
+            p1_clean = normalize_plate_text(p1)
+            if p1 and LOOKS_LIKE_PLATE_RE.match(p1.upper()) and len(p1_clean) >= 6 and len(p0_clean) <= 5:
+                raw_flat, raw_plate = p0, p1
             else:
-                missing_count += 1
+                raw_plate, raw_flat = p0, p1
 
-            db.add(
-                BulkUploadItem(
-                    batch_id=batch.id,
-                    row_number=row_idx,
-                    raw_plate=raw_plate,
-                    normalized_plate=norm_plate,
-                    member_name=member_name,
-                    flat_number=flat_number,
-                    mobile_number=mobile_number,
-                    email=email or None,
-                    vehicle_type=vehicle_type,
-                    validation_status=v_status,
-                    error_reason=reason,
-                    is_non_member=True,
-                    resolved=False,
-                )
-            )
+        parsed_rows.append(
+            {
+                "row_number": line_no,
+                "raw_plate": raw_plate,
+                "flat_number": raw_flat,
+                "member_name": p2,
+                "mobile_number": p3,
+                "email": p4,
+                "vehicle_type": "Car",
+            }
+        )
 
-    batch.total_rows = total_rows
-    batch.imported_count = imported_count
-    batch.duplicate_count = dup_count
-    batch.invalid_syntax_count = syntax_count
-    batch.missing_fields_count = missing_count
+    if not parsed_rows:
+        raise HTTPException(
+            status_code=400,
+            detail="No entries found. Paste at least one line such as: GJ01AB1234, A-101",
+        )
+
+    return _process_parsed_rows(
+        db,
+        filename="pasted_csv_text.csv",
+        username=current_user.username,
+        parsed_rows=parsed_rows,
+        duplicate_action=payload.duplicate_action,
+    )
+
+
+@router.post("/batches/{batch_id}/resolve-duplicates")
+def resolve_batch_duplicates(
+    batch_id: int,
+    payload: ResolveDuplicatesRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Resolve pending DUPLICATE rows in a batch by replacing existing records or skipping them."""
+    batch = db.query(BulkUploadBatch).filter(BulkUploadBatch.id == batch_id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Bulk upload batch not found")
+
+    dup_items = (
+        db.query(BulkUploadItem)
+        .filter(
+            BulkUploadItem.batch_id == batch_id,
+            BulkUploadItem.validation_status == "DUPLICATE",
+            BulkUploadItem.resolved.is_(False),
+        )
+        .all()
+    )
+    replaced = 0
+    skipped = 0
+    for item in dup_items:
+        norm_p = item.normalized_plate or normalize_plate_text(item.raw_plate or "")
+        if payload.action == "replace" and norm_p:
+            try:
+                with db.begin_nested():
+                    _create_or_update_member_and_vehicle(
+                        db,
+                        norm_plate=norm_p,
+                        member_name=item.member_name or "",
+                        flat_number=item.flat_number or "N/A",
+                        mobile_number=item.mobile_number or "",
+                        email=item.email,
+                        vehicle_type=item.vehicle_type or "Car",
+                        replace_existing=True,
+                    )
+                item.validation_status = "VALID_MEMBER"
+                item.error_reason = ""
+                item.is_non_member = False
+                item.resolved = True
+                replaced += 1
+            except Exception as exc:
+                item.error_reason = f"Replace failed for '{norm_p}': {exc}"
+        else:
+            item.validation_status = "SKIPPED_DUPLICATE"
+            item.error_reason = f"Skipped duplicate plate '{norm_p}'"
+            item.is_non_member = False
+            item.resolved = True
+            skipped += 1
+
+    batch.imported_count = (batch.imported_count or 0) + replaced
+    db.add(
+        AuditLog(
+            username=current_user.username,
+            action="BULK_DUPLICATE_RESOLUTION",
+            details=f"Batch #{batch_id} action={payload.action} replaced={replaced} skipped={skipped}",
+        )
+    )
     db.commit()
     db.refresh(batch)
-    return _serialize_batch(batch)
+    return _serialize_batch(batch, replaced_count=replaced, skipped_count=skipped)
 
 
 @router.get("/batches/latest", dependencies=[Depends(get_current_user)])
@@ -409,7 +805,7 @@ def edit_and_revalidate_bulk_item(
     item.error_reason = reason
 
     if v_status == "VALID_MEMBER":
-        _create_member_and_vehicle(
+        _create_or_update_member_and_vehicle(
             db,
             norm_plate=norm_plate,
             member_name=item.member_name or "",
@@ -417,6 +813,7 @@ def edit_and_revalidate_bulk_item(
             mobile_number=item.mobile_number or "",
             email=item.email,
             vehicle_type=item.vehicle_type or "Car",
+            replace_existing=False,
         )
         item.is_non_member = False
         item.resolved = True

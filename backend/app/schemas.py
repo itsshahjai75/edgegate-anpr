@@ -11,9 +11,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 PLATE_NORMALIZE_RE = re.compile(r"[^A-Z0-9]")
-STRICT_PLATE_SYNTAX_RE = re.compile(
-    r"^(?:[A-Z]{2}\d{1,2}[A-Z]{0,3}\d{1,4}|\d{2}BH\d{4}[A-Z]{1,2}|[A-Z]{1,3}\d{1,4}[A-Z]{0,3})$"
-)
 
 
 def normalize_plate_text(plate: str) -> str:
@@ -22,25 +19,18 @@ def normalize_plate_text(plate: str) -> str:
 
 
 def validate_plate_syntax(raw_plate: str) -> tuple[bool, str, str]:
-    """Validate license plate syntax for bulk import and tracking.
+    """Open license plate validator supporting central, state, BH, and custom alphanumeric plates.
 
     Returns (is_valid, normalized_plate, reason).
     """
     raw = (raw_plate or "").strip()
     if not raw:
-        return False, "", "Missing license plate number"
-    # Flag illegal special symbols other than spaces/hyphens
-    if re.search(r"[^A-Za-z0-9\s\-]", raw):
-        return False, normalize_plate_text(raw), "Contains invalid symbols"
+        return False, "", "Plate number is empty"
+    if re.search(r"[^A-Za-z0-9\s\-/]", raw):
+        return False, normalize_plate_text(raw), f"Plate '{raw}' contains invalid symbols (use only letters, numbers, spaces, or hyphens)"
     norm = normalize_plate_text(raw)
-    if len(norm) < 5 or len(norm) > 12:
-        return False, norm, f"Invalid length ({len(norm)} chars; expected 5-12)"
-    has_alpha = any(c.isalpha() for c in norm)
-    has_digit = any(c.isdigit() for c in norm)
-    if not (has_alpha and has_digit):
-        return False, norm, "Plate must contain both letters and numbers"
-    if not STRICT_PLATE_SYNTAX_RE.match(norm):
-        return False, norm, "Does not match standard plate syntax (e.g., MH12AB1234)"
+    if len(norm) < 2 or len(norm) > 32:
+        return False, norm, f"Plate '{raw}' length ({len(norm)} chars) must be 2-32 alphanumeric characters"
     return True, norm, ""
 
 
@@ -97,14 +87,16 @@ class TokenResponse(BaseModel):
 
 class ResidentBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
-    flat_number: str = Field(..., min_length=1, max_length=64)
-    mobile_number: str = Field(..., min_length=6, max_length=32)
+    flat_number: Optional[str] = Field(default="", max_length=64)
+    mobile_number: Optional[str] = Field(default="", max_length=32)
     email: Optional[str] = Field(default=None, max_length=160)
     is_active: bool = True
     notes: Optional[str] = None
 
 
 class ResidentCreate(ResidentBase):
+    plate_number: Optional[str] = Field(default=None, max_length=32)
+    vehicle_type: Optional[str] = Field(default="4-Wheeler", max_length=48)
     app_username: Optional[str] = Field(default=None, max_length=64)
     app_password: Optional[str] = Field(default=None, min_length=4, max_length=128)
 
@@ -464,9 +456,11 @@ class SystemSettingsOut(BaseModel):
     barrier_mode: BarrierDriverType = "MOCK"
     simulation_mode: bool = True
     default_cooldown_seconds: int = 5
+    barrier_hold_seconds: float = 6.0
     camera_check_interval_minutes: int = 15
     auto_open_threshold: float = 0.50
     guard_confirm_threshold: float = 0.0
+    low_accuracy_action: Literal["WAIT_GUARD_REMOTE", "AUTO_OPEN"] = "WAIT_GUARD_REMOTE"
     reverse_logging_enabled: bool = True
     vehicle_only_mode: bool = True
     retention_days: int = 30
@@ -487,9 +481,11 @@ class SystemSettingsUpdate(BaseModel):
     barrier_mode: Optional[BarrierDriverType] = None
     simulation_mode: Optional[bool] = None
     default_cooldown_seconds: Optional[int] = Field(default=None, ge=1, le=300)
+    barrier_hold_seconds: Optional[float] = Field(default=None, ge=1.0, le=120.0)
     camera_check_interval_minutes: Optional[int] = Field(default=None, ge=1, le=120)
-    auto_open_threshold: Optional[float] = Field(default=None, ge=0.10, le=1.0)
+    auto_open_threshold: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     guard_confirm_threshold: Optional[float] = Field(default=None, ge=0.0, le=0.95)
+    low_accuracy_action: Optional[Literal["WAIT_GUARD_REMOTE", "AUTO_OPEN"]] = None
     reverse_logging_enabled: Optional[bool] = None
     vehicle_only_mode: Optional[bool] = None
     retention_days: Optional[int] = Field(default=None, ge=1, le=365)

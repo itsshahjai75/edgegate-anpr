@@ -243,6 +243,7 @@ def main() -> int:
                 headers=qa.auth_headers(),
                 json={
                     "plate_number": raw_plate,
+                    "flat_number": "QA-101",
                     "owner_name": "QA Test Driver",
                     "company_name": "Acme Logistics",
                     "vehicle_type": "SUV",

@@ -289,21 +289,51 @@ class ScanProcessor:
         guard_min = 0.0
         rows = (
             db.query(SystemSetting)
-            .filter(SystemSetting.key.in_(["auto_open_threshold", "guard_confirm_threshold"]))
+            .filter(
+                SystemSetting.key.in_(
+                    [
+                        "auto_open_threshold",
+                        "guard_confirm_threshold",
+                        "low_accuracy_action",
+                        "barrier_hold_seconds",
+                    ]
+                )
+            )
             .all()
         )
         for row in rows:
             try:
-                val = float(json.loads(row.value))
+                val = json.loads(row.value)
             except Exception:
                 continue
             if row.key == "auto_open_threshold":
-                auto_open = max(0.10, min(1.0, val))
+                auto_open = max(0.0, min(1.0, float(val)))
             elif row.key == "guard_confirm_threshold":
-                guard_min = max(0.0, min(0.95, val))
+                guard_min = max(0.0, min(0.95, float(val)))
         if guard_min > auto_open:
             guard_min = max(0.0, auto_open - 0.05)
         return auto_open, guard_min
+
+    @staticmethod
+    def _load_gate_behavior(db: Session) -> tuple[str, float]:
+        """Load configurable low-accuracy gate action & barrier hold-open seconds."""
+        low_action = "WAIT_GUARD_REMOTE"
+        hold_secs = 6.0
+        rows = (
+            db.query(SystemSetting)
+            .filter(SystemSetting.key.in_(["low_accuracy_action", "barrier_hold_seconds"]))
+            .all()
+        )
+        for row in rows:
+            try:
+                val = json.loads(row.value)
+            except Exception:
+                continue
+            if row.key == "low_accuracy_action" and str(val).upper() in ("WAIT_GUARD_REMOTE", "AUTO_OPEN"):
+                low_action = str(val).upper()
+            elif row.key == "barrier_hold_seconds":
+                hold_secs = max(1.0, min(120.0, float(val)))
+        return low_action, hold_secs
 
     @staticmethod
     def _load_vehicle_only_mode(db: Session) -> bool:
@@ -470,6 +500,7 @@ class ScanProcessor:
                     }
 
             auto_open_thr, guard_confirm_thr = self._load_gate_thresholds(db)
+            low_accuracy_action, global_hold_seconds = self._load_gate_behavior(db)
             vehicle_only_mode = self._load_vehicle_only_mode(db)
 
             # 2. 5-Angle Company Logo Matcher (skipped if plate already qualifies for auto-open)
@@ -558,10 +589,14 @@ class ScanProcessor:
             plate_tier, plate_verified = classify_verification_tier(plate_conf)
             barrier_res: dict[str, Any] | None = None
             has_barrier = str(camera.barrier_driver or "MOCK").strip().upper() != "NONE"
+            eff_hold = float(barrier_cfg.get("hold_seconds") or global_hold_seconds)
             t_bar0 = time.perf_counter()
 
-            if is_member_matched and plate_conf >= auto_open_thr:
-                # >= auto_open_threshold (default >50%) -> Auto-open boom barrier if configured (else Monitor Only)
+            member_auto_open = is_member_matched and (
+                plate_conf >= auto_open_thr or low_accuracy_action == "AUTO_OPEN"
+            )
+            if member_auto_open:
+                # >= auto_open_threshold OR admin low_accuracy_action == AUTO_OPEN -> Auto-open boom barrier if configured
                 scan_status = "AUTHORIZED_PLATE"
                 match_type = "PLATE"
                 matched_company = matched_vehicle.company_name
@@ -575,10 +610,13 @@ class ScanProcessor:
                     config=barrier_cfg,
                     camera_name=camera.name,
                     reason=f"PLATE:{plate_res.plate_text}",
+                    hold_seconds=eff_hold,
                     trace_id=trace_id,
                 )
                 barrier_action = barrier_res["status"]
-            elif logo_res.matched and logo_res.confidence >= auto_open_thr:
+            elif logo_res.matched and (
+                logo_res.confidence >= auto_open_thr or low_accuracy_action == "AUTO_OPEN"
+            ):
                 scan_status = "AUTHORIZED_LOGO"
                 match_type = "LOGO"
                 matched_company = logo_res.company_name
@@ -592,6 +630,7 @@ class ScanProcessor:
                     config=barrier_cfg,
                     camera_name=camera.name,
                     reason=f"LOGO:{logo_res.company_name}",
+                    hold_seconds=eff_hold,
                     trace_id=trace_id,
                 )
                 barrier_action = barrier_res["status"]
