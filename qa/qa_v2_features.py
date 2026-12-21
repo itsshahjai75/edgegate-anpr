@@ -589,6 +589,26 @@ def run_all() -> None:
         logs_res = client.get("/api/logs/system", headers=admin_hdr, params={"limit": 50})
         assert logs_res.status_code == 200 and logs_res.json()["total"] >= 1, logs_res.text
 
+        # 25. Human-Silhouette Motion Skip + Lightweight Mobile OCR + Status/Error Reason Exposure
+        human_scene = np.full((360, 640, 3), 230, dtype=np.uint8)
+        cv2.rectangle(human_scene, (300, 40), (345, 340), (50, 50, 60), -1)  # vertical pedestrian silhouette
+        with SessionLocal() as db:
+            cam_obj = db.query(Camera).filter(Camera.id == cam_id).first()
+            t_hum = time.perf_counter()
+            hum_res = scan_processor.process_frame(
+                human_scene,
+                cam_obj,
+                apply_rois=True,
+                bypass_cooldown=True,
+                source_label="ROI_MOTION_TRIGGER",
+            )
+            hum_ms = (time.perf_counter() - t_hum) * 1000.0
+            assert hum_res.get("skipped_non_vehicle") is True, hum_res
+            assert hum_ms < 1500.0, f"Human frame took too long: {hum_ms}ms"
+
+        scans_list = client.get("/api/scans", headers=admin_hdr, params={"limit": 10}).json()
+        assert scans_list and "status_reason" in scans_list[0], scans_list[0]
+
         s_low = client.put(
             "/api/settings",
             headers=admin_hdr,

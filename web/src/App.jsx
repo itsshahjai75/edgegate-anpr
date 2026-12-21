@@ -8,6 +8,7 @@ import {
   FlaskConical,
   LayoutDashboard,
   LogOut,
+  Menu,
   PauseCircle,
   PlayCircle,
   ScrollText,
@@ -17,6 +18,7 @@ import {
   VolumeX,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import api, {
   clearAuthSession,
@@ -63,6 +65,7 @@ export default function App() {
   const [toast, setToast] = useState(null);
   const [unverifiedAlert, setUnverifiedAlert] = useState(null);
   const [serverVersion, setServerVersion] = useState(WEB_VERSION);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [alarmMuted, setAlarmMuted] = useState(() => localStorage.getItem('edgegate_alarm_muted') === '1');
 
   const playUnverifiedAlarm = useCallback(() => {
@@ -284,48 +287,151 @@ export default function App() {
     );
   }
 
+  const activeNavItem = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
+
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col lg:flex-row">
-      {/* Sidebar */}
-      <aside className="w-full lg:w-64 border-b lg:border-b-0 lg:border-r border-slate-800 bg-slate-900/90 flex flex-col justify-between shrink-0">
-        <div>
-          <div className="px-5 py-4 border-b border-slate-800 flex items-center gap-3">
+    <div className="h-screen overflow-hidden bg-slate-950 text-slate-100 flex flex-col">
+      {/* Sticky Top Header with Hamburger Sliding Menu Toggle */}
+      <header className="h-14 shrink-0 border-b border-slate-800 bg-slate-900/95 px-4 flex items-center justify-between gap-3 z-30">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={() => setSidebarOpen((v) => !v)}
+            aria-label="Toggle navigation menu"
+            className="inline-flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-800/90 hover:bg-slate-700 px-3 py-1.5 text-xs font-semibold text-white transition"
+          >
+            <Menu className="h-4 w-4 text-emerald-400" />
+            <span className="hidden sm:inline">Menu</span>
+          </button>
+          <div className="h-8 w-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 shrink-0">
+            <Shield className="h-4 w-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-bold text-white truncate">
+              EdgeGate ANPR · <span className="text-emerald-300">{activeNavItem.label}</span>
+            </div>
+            <div className="text-[10px] font-mono text-slate-400 truncate">
+              Web v{WEB_VERSION} · Edge v{serverVersion}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={togglingService}
+            onClick={() =>
+              handleToggleService(
+                !serviceStatus.service_enabled,
+                serviceStatus.service_enabled ? 'Admin Standby / Non-Clash Pause' : ''
+              )
+            }
+            className={`hidden md:inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+              serviceStatus.service_enabled
+                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                : 'border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+            }`}
+          >
+            {serviceStatus.service_enabled ? (
+              <>
+                <PauseCircle className="h-3.5 w-3.5" />
+                Service: ACTIVE
+              </>
+            ) : (
+              <>
+                <PlayCircle className="h-3.5 w-3.5" />
+                Service: PAUSED
+              </>
+            )}
+          </button>
+          <span
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
+              wsConnected
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                : 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+            }`}
+          >
+            {wsConnected ? <Wifi className="h-3.5 w-3.5" /> : <WifiOff className="h-3.5 w-3.5" />}
+            {wsConnected ? 'Live' : 'Syncing'}
+          </span>
+          <button
+            type="button"
+            onClick={toggleMute}
+            title={alarmMuted ? 'Unmute Unverified Alarm' : 'Mute Unverified Alarm'}
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
+              alarmMuted
+                ? 'border-slate-700 bg-slate-800 text-slate-400'
+                : 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+            }`}
+          >
+            {alarmMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+            <span className="hidden sm:inline">{alarmMuted ? 'Muted' : 'Sound ON'}</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Hamburger Sliding Drawer Backdrop */}
+      {sidebarOpen && (
+        <div
+          onClick={() => setSidebarOpen(false)}
+          className="fixed inset-0 bg-black/65 backdrop-blur-[1px] z-40"
+        />
+      )}
+
+      {/* Sliding Left Menu Drawer (independent vertical scroll + pinned visible footer) */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-50 w-72 border-r border-slate-800 bg-slate-900 shadow-2xl flex flex-col transform transition-transform duration-200 ease-out ${
+          sidebarOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div className="px-4 py-3.5 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2.5">
             <div className="h-9 w-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
               <Shield className="h-5 w-5" />
             </div>
             <div>
               <div className="text-sm font-bold text-white">EdgeGate ANPR</div>
-              <div className="text-[11px] text-slate-400">Offline Edge AI Console</div>
-              <div className="text-[10px] font-mono text-emerald-400 mt-0.5">
+              <div className="text-[10px] font-mono text-emerald-400">
                 Web v{WEB_VERSION} · Edge v{serverVersion}
               </div>
             </div>
           </div>
-
-          <nav className="p-3 flex lg:flex-col gap-1 overflow-x-auto">
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  className={`flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-xs font-semibold whitespace-nowrap transition ${
-                    active
-                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                      : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200 border border-transparent'
-                  }`}
-                >
-                  <Icon className="h-4 w-4 shrink-0" />
-                  {item.label}
-                </button>
-              );
-            })}
-          </nav>
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(false)}
+            aria-label="Close navigation menu"
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
 
-        <div className="p-4 border-t border-slate-800 flex lg:flex-col gap-2.5 items-center lg:items-stretch justify-between">
+        <nav className="flex-1 min-h-0 overflow-y-auto p-3 space-y-1">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(item.id);
+                  setSidebarOpen(false);
+                }}
+                className={`w-full flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-xs font-semibold whitespace-nowrap transition ${
+                  active
+                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                    : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200 border border-transparent'
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="shrink-0 p-4 border-t border-slate-800 flex flex-col gap-2.5 bg-slate-900/95">
           <button
             type="button"
             disabled={togglingService}
@@ -402,8 +508,8 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Main Content */}
-      <main className="flex-1 p-5 lg:p-7 overflow-y-auto">
+      {/* Main Content (independent full-width scroll) */}
+      <main className="flex-1 min-h-0 p-4 lg:p-6 overflow-y-auto">
         {!serviceStatus.service_enabled && (
           <div className="mb-5 rounded-xl border border-amber-500/50 bg-amber-500/15 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
             <div className="text-sm text-amber-100">

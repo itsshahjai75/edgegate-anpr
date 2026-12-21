@@ -66,14 +66,28 @@ class PlateRecognizer:
         if self._ocr is None:
             from paddleocr import PaddleOCR
 
-            self._ocr = PaddleOCR(
-                lang="en",
-                use_doc_orientation_classify=False,
-                use_doc_unwarping=False,
-                use_textline_orientation=False,
-                enable_mkldnn=False,
-            )
-            logger.info("Initialized offline PaddleOCR engine")
+            mobile_det_dir = LOCAL_PADDLEX_DIR / "official_models" / "PP-OCRv5_mobile_det"
+            mobile_rec_dir = LOCAL_PADDLEX_DIR / "official_models" / "en_PP-OCRv5_mobile_rec"
+            if mobile_det_dir.is_dir() and mobile_rec_dir.is_dir():
+                self._ocr = PaddleOCR(
+                    lang="en",
+                    text_detection_model_name="PP-OCRv5_mobile_det",
+                    text_recognition_model_name="en_PP-OCRv5_mobile_rec",
+                    use_doc_orientation_classify=False,
+                    use_doc_unwarping=False,
+                    use_textline_orientation=False,
+                    enable_mkldnn=False,
+                )
+                logger.info("Initialized offline lightweight PaddleOCR engine (PP-OCRv5_mobile_det)")
+            else:
+                self._ocr = PaddleOCR(
+                    lang="en",
+                    use_doc_orientation_classify=False,
+                    use_doc_unwarping=False,
+                    use_textline_orientation=False,
+                    enable_mkldnn=False,
+                )
+                logger.info("Initialized offline PaddleOCR engine")
         dummy = np.full((64, 180, 3), 240, dtype=np.uint8)
         self._ocr.predict(dummy)
 
@@ -162,19 +176,24 @@ class PlateRecognizer:
         boxes: list[tuple[float, list[int]]] = []
         for cnt in contours:
             x, y, bw, bh = cv2.boundingRect(cnt)
-            if bw < 28 or bh < 10:
+            if bw < 34 or bh < 11:
                 continue
             aspect = bw / float(bh)
             area_ratio = (bw * bh) / float(max(1, ww * wh))
-            # Support both 1-line (car/truck) and 2-line square-ish (2W bike/3W auto) plates
-            if 1.0 <= aspect <= 7.5 and 0.003 <= area_ratio <= 0.85:
+            # Support both 1-line wide (car/truck/BH) and 2-line (2W bike/3W auto) plates; reject vertical/human blobs
+            if 1.15 <= aspect <= 8.5 and 0.004 <= area_ratio <= 0.85:
+                patch = gray[y : y + bh, x : x + bw]
+                # Require crisp horizontal character-stroke gradient variance (skips smooth clothes/walls/shadows)
+                grad_x = float(np.mean(np.abs(cv2.Sobel(patch, cv2.CV_32F, 1, 0, ksize=3))))
+                if grad_x < 7.5:
+                    continue
                 ox1 = int(max(0, (x - int(bw * 0.06)) * inv_scale))
                 oy1 = int(max(0, (y - int(bh * 0.10)) * inv_scale))
                 ox2 = int(min(w, (x + bw + int(bw * 0.06)) * inv_scale))
                 oy2 = int(min(h, (y + bh + int(bh * 0.10)) * inv_scale))
-                boxes.append((bw * bh, [ox1, oy1, ox2, oy2]))
+                boxes.append((bw * bh * grad_x, [ox1, oy1, ox2, oy2]))
         boxes.sort(key=lambda item: item[0], reverse=True)
-        return [b for _, b in boxes[:3]]
+        return [b for _, b in boxes[:2]]
 
     @staticmethod
     def _prepare_ocr_crop_with_meta(crop_bgr: np.ndarray) -> tuple[np.ndarray, float, int]:
@@ -288,11 +307,11 @@ class PlateRecognizer:
         if not boxes:
             boxes = self._detect_plate_boxes_cv(image_bgr)
 
-        # Keep candidate count tight (max 2 localized boxes + 1 full fallback) for fast response
+        # Keep candidate count ultra-tight (1 localized box + 1 fallback at most) for <1s response
         candidate_regions: list[tuple[list[int], np.ndarray]] = []
         full_area = max(1, w * h)
         covers_most = False
-        for box in boxes[:2]:
+        for box in boxes[:1]:
             x1, y1, x2, y2 = box
             box_area = max(1, (x2 - x1) * (y2 - y1))
             if box_area / full_area >= 0.45:

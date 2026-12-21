@@ -75,6 +75,7 @@ a = Analysis(
         "app.routers.companies",
         "app.routers.health",
         "app.routers.license",
+        "app.routers.logs",
         "app.routers.resident_app",
         "app.routers.residents",
         "app.routers.scans",

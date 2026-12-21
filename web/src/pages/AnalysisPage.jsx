@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import api, { buildMediaUrl, downloadAuthenticatedFile } from '../api/client';
+import ColumnSelector, { loadSavedColumns } from '../components/ColumnSelector';
 import PaginationBar from '../components/PaginationBar';
 import PlateHistoryModal, { getAccuracyBorderClass } from '../components/PlateHistoryModal';
 import ScanImageLightbox from '../components/ScanImageLightbox';
@@ -46,6 +47,7 @@ export default function AnalysisPage() {
   const [lightboxState, setLightboxState] = useState({ scan: null, index: 0 });
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
+  const [cols, setCols] = useState(() => loadSavedColumns('edgegate_analysis_cols_v1'));
 
   const buildParams = () => {
     const p = {};
@@ -76,18 +78,21 @@ export default function AnalysisPage() {
     fetchAnalysis();
   }, [filters.sort, filters.status, filters.trigger_tag, filters.vehicle_type, filters.camera_type]);
 
-  const handleExport = async (kind) => {
+  const handleExport = async (kind, exportAll = false) => {
     setActionErr('');
     setActionMsg('');
-    setExporting(kind);
+    setExporting(`${kind}-${exportAll ? 'all' : 'filt'}`);
     try {
       const ext = kind === 'excel' ? 'xlsx' : 'pdf';
+      const params = exportAll ? { sort: filters.sort || 'recent' } : buildParams();
       await downloadAuthenticatedFile(
         `/api/analysis/export/${kind}`,
-        `EdgeGate_ANPR_Analysis_Report.${ext}`,
-        buildParams()
+        `EdgeGate_ANPR_${exportAll ? 'All_Logs' : 'Filtered_Report'}.${ext}`,
+        params
       );
-      setActionMsg(`Downloaded filtered ${kind.toUpperCase()} report.`);
+      setActionMsg(
+        `Downloaded ${exportAll ? 'ALL records' : 'filtered'} ${kind.toUpperCase()} report.`
+      );
     } catch (err) {
       setActionErr(err.response?.data?.detail || err.message || `Failed to export ${kind.toUpperCase()} report.`);
     } finally {
@@ -211,23 +216,48 @@ export default function AnalysisPage() {
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <ColumnSelector
+            columns={cols}
+            onChange={setCols}
+            storageKey="edgegate_analysis_cols_v1"
+          />
           <button
             type="button"
             disabled={exporting !== ''}
-            onClick={() => handleExport('excel')}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 px-3.5 py-2 text-xs font-semibold text-slate-950"
+            onClick={() => handleExport('excel', false)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 px-3 py-2 text-xs font-semibold text-slate-950"
           >
             <FileSpreadsheet className="h-4 w-4" />
-            {exporting === 'excel' ? 'Preparing Excel...' : 'Export Filtered Excel (.xlsx)'}
+            {exporting === 'excel-filt' ? 'Preparing...' : 'Export Filtered (.xlsx)'}
           </button>
           <button
             type="button"
             disabled={exporting !== ''}
-            onClick={() => handleExport('pdf')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-60 px-3.5 py-2 text-xs font-semibold text-sky-200"
+            onClick={() => handleExport('pdf', false)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-60 px-3 py-2 text-xs font-semibold text-sky-200"
           >
             <FileText className="h-4 w-4" />
-            {exporting === 'pdf' ? 'Preparing PDF...' : 'Export Filtered PDF'}
+            {exporting === 'pdf-filt' ? 'Preparing...' : 'Export Filtered (.pdf)'}
+          </button>
+          <button
+            type="button"
+            disabled={exporting !== ''}
+            onClick={() => handleExport('excel', true)}
+            title="Export all logs without filters"
+            className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 px-2.5 py-2 text-xs font-medium text-emerald-300"
+          >
+            <Download className="h-3.5 w-3.5" />
+            All .xlsx
+          </button>
+          <button
+            type="button"
+            disabled={exporting !== ''}
+            onClick={() => handleExport('pdf', true)}
+            title="Export all logs to PDF without filters"
+            className="inline-flex items-center gap-1 rounded-lg border border-sky-500/35 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 px-2.5 py-2 text-xs font-medium text-sky-300"
+          >
+            <Download className="h-3.5 w-3.5" />
+            All .pdf
           </button>
           {selectedIds.length > 0 && (
             <button
@@ -469,13 +499,13 @@ export default function AnalysisPage() {
         </div>
       )}
 
-      {/* Results Table with bounded dual scroll + pagination + uncropped thumbnails */}
+      {/* Results Table with compact customizable columns, bounded dual scroll & uncropped thumbnails */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/90 overflow-hidden">
         <div className="max-h-[65vh] overflow-auto">
-          <table className="w-full min-w-[1220px] text-left text-xs">
+          <table className="w-full text-left text-xs">
             <thead className="sticky top-0 z-10 bg-slate-950 text-[11px] uppercase text-slate-400 border-b border-slate-800">
               <tr>
-                <th className="px-3 py-3 w-8">
+                <th className="px-2.5 py-2.5 w-8">
                   <input
                     type="checkbox"
                     checked={allVisibleSelected}
@@ -483,29 +513,28 @@ export default function AnalysisPage() {
                     title="Select all visible rows"
                   />
                 </th>
-                <th className="px-4 py-3 whitespace-nowrap">Date &amp; Time</th>
-                <th className="px-4 py-3 whitespace-nowrap">Plate (Click History)</th>
-                <th className="px-4 py-3 whitespace-nowrap">Vehicle Type</th>
-                <th className="px-4 py-3 whitespace-nowrap">Member &amp; Flat</th>
-                <th className="px-4 py-3 whitespace-nowrap">Camera / Type</th>
-                <th className="px-4 py-3 whitespace-nowrap">Accuracy</th>
-                <th className="px-4 py-3 whitespace-nowrap">Response</th>
-                <th className="px-4 py-3 whitespace-nowrap">Status</th>
-                <th className="px-4 py-3 whitespace-nowrap">Images (Main · Marked · Plate)</th>
-                <th className="px-3 py-3 text-right whitespace-nowrap">Delete</th>
+                {cols.timestamp && <th className="px-2.5 py-2.5 whitespace-nowrap">Date &amp; Time</th>}
+                {cols.plate_flat && <th className="px-2.5 py-2.5 whitespace-nowrap">Vehicle &amp; Flat</th>}
+                {cols.vehicle_type && <th className="px-2.5 py-2.5 whitespace-nowrap">Type</th>}
+                {cols.owner_name && <th className="px-2.5 py-2.5 whitespace-nowrap">Member</th>}
+                {cols.status_action && <th className="px-2.5 py-2.5 whitespace-nowrap">Status &amp; Action</th>}
+                {cols.camera && <th className="px-2.5 py-2.5 whitespace-nowrap">Camera</th>}
+                {cols.confidence && <th className="px-2.5 py-2.5 whitespace-nowrap">Acc %</th>}
+                {cols.images && <th className="px-2.5 py-2.5 whitespace-nowrap">Images (Main · Marked · Plate)</th>}
+                <th className="px-2.5 py-2.5 text-right whitespace-nowrap">Del</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800">
               {loading ? (
                 <tr>
-                  <td colSpan={11} className="px-4 py-8 text-center text-slate-400">
+                  <td colSpan={Math.max(3, Object.values(cols).filter(Boolean).length + 2)} className="px-4 py-8 text-center text-slate-400">
                     <RefreshCw className="h-4 w-4 animate-spin inline mr-2" />
                     Querying rolling logs...
                   </td>
                 </tr>
               ) : items.length === 0 ? (
                 <tr>
-                  <td colSpan={11} className="px-4 py-8 text-center text-slate-500">
+                  <td colSpan={Math.max(3, Object.values(cols).filter(Boolean).length + 2)} className="px-4 py-8 text-center text-slate-500">
                     No logs match the selected filters.
                   </td>
                 </tr>
@@ -513,107 +542,133 @@ export default function AnalysisPage() {
                 items.slice((page - 1) * pageSize, page * pageSize).map((row) => {
                   const tsObj = new Date(row.timestamp);
                   const tsValid = !Number.isNaN(tsObj.getTime());
+                  const hoverReason =
+                    row.barrier_error ||
+                    row.status_reason ||
+                    (row.barrier_action === 'ERROR'
+                      ? 'Barrier relay communication failed — check Settings or USB/HTTP relay connection'
+                      : '');
                   return (
                     <tr key={row.id} className="hover:bg-slate-800/35">
-                      <td className="px-3 py-3">
+                      <td className="px-2.5 py-2">
                         <input
                           type="checkbox"
                           checked={selectedIds.includes(row.id)}
                           onChange={() => toggleSelectRow(row.id)}
                         />
                       </td>
-                      <td className="px-4 py-3 text-slate-300 whitespace-nowrap">
-                        <div className="font-semibold text-white">
-                          {tsValid
-                            ? tsObj.toLocaleDateString(undefined, {
-                                year: 'numeric',
-                                month: 'short',
-                                day: '2-digit',
-                              })
-                            : '—'}
-                        </div>
-                        <div className="font-mono text-[11px] text-emerald-300">
-                          {tsValid
-                            ? tsObj.toLocaleTimeString(undefined, {
-                                hour: '2-digit',
-                                minute: '2-digit',
-                                second: '2-digit',
-                                hour12: true,
-                              })
-                            : '—'}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        {row.detected_text ? (
-                          <button
-                            type="button"
-                            onClick={() => setSelectedPlate(row.detected_text)}
-                            className={`font-mono font-bold px-2.5 py-0.5 rounded ${getAccuracyBorderClass(
-                              row.confidence
-                            )}`}
-                          >
-                            {row.detected_text}
-                          </button>
-                        ) : (
-                          <span className="font-mono text-rose-300 border border-rose-500/60 px-2 py-0.5 rounded">
-                            UNREADABLE
+                      {cols.timestamp && (
+                        <td className="px-2.5 py-2 text-slate-300 whitespace-nowrap">
+                          <div className="font-semibold text-white">
+                            {tsValid
+                              ? tsObj.toLocaleDateString(undefined, {
+                                  year: 'numeric',
+                                  month: 'short',
+                                  day: '2-digit',
+                                })
+                              : '—'}
+                          </div>
+                          <div className="font-mono text-[11px] text-emerald-300">
+                            {tsValid
+                              ? tsObj.toLocaleTimeString(undefined, {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                  second: '2-digit',
+                                  hour12: true,
+                                })
+                              : '—'}
+                          </div>
+                          <span className="inline-flex items-center gap-1 text-[10px] text-sky-400">
+                            <Clock className="h-3 w-3" />
+                            {(row.response_time_ms / 1000).toFixed(2)}s
                           </span>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        <span className="inline-flex items-center rounded-md border border-slate-700 bg-slate-800/80 px-2 py-0.5 text-[11px] font-semibold text-sky-200">
-                          {row.vehicle_type || 'Unknown'}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 text-slate-300 whitespace-nowrap">
-                        <div className="font-medium text-white">{row.member_name || 'Non-Member'}</div>
-                        <div className="text-[11px] text-slate-400">{row.flat_number || '-'}</div>
-                      </td>
-                      <td className="px-4 py-3 text-slate-300 whitespace-nowrap">
-                        <div>{row.camera_name}</div>
-                        <span className="text-[10px] font-bold text-sky-300">{row.camera_type}</span>
-                      </td>
-                      <td className="px-4 py-3 font-semibold text-white whitespace-nowrap">
-                        {Math.round((row.confidence || 0) * 100)}%
-                      </td>
-                      <td className="px-4 py-3 text-slate-300 whitespace-nowrap">
-                        <span className="inline-flex items-center gap-1">
-                          <Clock className="h-3 w-3 text-sky-400" />
-                          {(row.response_time_ms / 1000).toFixed(2)}s
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 space-y-1 whitespace-nowrap">
-                        {row.log_tag && <StatusBadge value={row.log_tag.replaceAll(' ', '_')} />}
-                        <div>
-                          <StatusBadge value={row.scan_status} />
-                        </div>
-                        <div>
-                          <StatusBadge value={row.barrier_action} />
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        <div className="flex items-center gap-2 shrink-0">
-                          {(row.snapshot_urls || []).slice(0, 3).map((u, idx) => (
-                            <button
-                              key={idx}
-                              type="button"
-                              onClick={() => setLightboxState({ scan: row, index: idx })}
-                              title={['Main', 'Marked', 'Plate'][idx] || `Image ${idx + 1}`}
-                              className="group relative shrink-0 rounded border border-slate-700 hover:border-emerald-400 bg-slate-950 overflow-hidden"
-                            >
-                              <img
-                                src={buildMediaUrl(u)}
-                                alt={['Main', 'Marked', 'Plate'][idx] || `Img ${idx + 1}`}
-                                className="h-14 w-20 min-w-[80px] object-contain bg-slate-950"
-                              />
-                              <span className="absolute bottom-0 inset-x-0 bg-slate-950/85 text-[9px] font-semibold text-slate-200 text-center leading-tight py-0.5">
-                                {['Main', 'Marked', 'Plate'][idx]}
+                        </td>
+                      )}
+                      {cols.plate_flat && (
+                        <td className="px-2.5 py-2 whitespace-nowrap">
+                          <div className="flex flex-col items-start gap-1">
+                            {row.detected_text ? (
+                              <button
+                                type="button"
+                                onClick={() => setSelectedPlate(row.detected_text)}
+                                className={`font-mono font-bold px-2 py-0.5 rounded ${getAccuracyBorderClass(
+                                  row.confidence
+                                )}`}
+                              >
+                                {row.detected_text}
+                              </button>
+                            ) : (
+                              <span className="font-mono text-rose-300 border border-rose-500/60 px-2 py-0.5 rounded">
+                                UNREADABLE
                               </span>
-                            </button>
-                          ))}
-                        </div>
-                      </td>
-                      <td className="px-3 py-3 text-right">
+                            )}
+                            <span className="text-[11px] font-semibold text-slate-200">
+                              {row.flat_number ? `Flat ${row.flat_number}` : 'Non-Member'}
+                            </span>
+                          </div>
+                        </td>
+                      )}
+                      {cols.vehicle_type && (
+                        <td className="px-2.5 py-2 whitespace-nowrap">
+                          <span className="inline-flex items-center rounded-md border border-slate-700 bg-slate-800/80 px-2 py-0.5 text-[11px] font-semibold text-sky-200">
+                            {row.vehicle_type || 'Unknown'}
+                          </span>
+                        </td>
+                      )}
+                      {cols.owner_name && (
+                        <td className="px-2.5 py-2 text-slate-300 whitespace-nowrap">
+                          <div className="font-medium text-white">{row.member_name || 'Non-Member'}</div>
+                        </td>
+                      )}
+                      {cols.status_action && (
+                        <td className="px-2.5 py-2 space-y-1 whitespace-nowrap">
+                          <div className="flex flex-wrap items-center gap-1">
+                            {row.log_tag && (
+                              <StatusBadge value={row.log_tag.replaceAll(' ', '_')} title={hoverReason} />
+                            )}
+                            <StatusBadge value={row.barrier_action} title={hoverReason} />
+                          </div>
+                          <div>
+                            <StatusBadge value={row.scan_status} title={hoverReason} />
+                          </div>
+                        </td>
+                      )}
+                      {cols.camera && (
+                        <td className="px-2.5 py-2 text-slate-300 whitespace-nowrap">
+                          <div>{row.camera_name}</div>
+                          <span className="text-[10px] font-bold text-sky-300">{row.camera_type}</span>
+                        </td>
+                      )}
+                      {cols.confidence && (
+                        <td className="px-2.5 py-2 font-semibold text-white whitespace-nowrap">
+                          {Math.round((row.confidence || 0) * 100)}%
+                        </td>
+                      )}
+                      {cols.images && (
+                        <td className="px-2.5 py-2 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {(row.snapshot_urls || []).slice(0, 3).map((u, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={() => setLightboxState({ scan: row, index: idx })}
+                                title={['Main', 'Marked', 'Plate'][idx] || `Image ${idx + 1}`}
+                                className="group relative shrink-0 rounded border border-slate-700 hover:border-emerald-400 bg-slate-950 overflow-hidden"
+                              >
+                                <img
+                                  src={buildMediaUrl(u)}
+                                  alt={['Main', 'Marked', 'Plate'][idx] || `Img ${idx + 1}`}
+                                  className="h-11 w-16 min-w-[64px] object-contain bg-slate-950"
+                                />
+                                <span className="absolute bottom-0 inset-x-0 bg-slate-950/85 text-[8px] font-semibold text-slate-200 text-center leading-tight py-0.5">
+                                  {['Main', 'Marked', 'Plate'][idx]}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        </td>
+                      )}
+                      <td className="px-2.5 py-2 text-right">
                         <button
                           type="button"
                           disabled={deleting}

@@ -17,13 +17,13 @@ import numpy as np
 
 os.environ.setdefault(
     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay",
+    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|reorder_queue_size;0|max_delay;0",
 )
 
 from app.config import BASE_DIR
 from app.database import SessionLocal
 from app.models import Camera, SystemSetting
-from app.services.motion_detector import ROIMotionDetector
+from app.services.motion_detector import ROIMotionDetector, crop_normalized_roi
 from app.services.scan_processor import scan_processor
 from app.services.service_control import is_service_enabled
 from app.services.trace_logger import trace_logger
@@ -200,10 +200,31 @@ class CameraWorker:
                 best_frame = frm
         return best_frame.copy()
 
+    def _pick_best_approach_frame(
+        self, fallback_frame: np.ndarray, plate_roi: dict[str, Any], trigger_mono: float
+    ) -> np.ndarray:
+        """Wait briefly for moving car (20-25km/h) to center inside ROI, then pick sharpest frame."""
+        self._stop_event.wait(0.18)
+        with self._frame_lock:
+            candidates = [frm.copy() for ts, frm in self._frame_ring if ts >= trigger_mono - 0.05]
+        if not candidates:
+            return fallback_frame
+        best_frame = candidates[-1]
+        best_score = -1.0
+        for frm in candidates[-4:]:
+            crop = crop_normalized_roi(frm, plate_roi)
+            score = ROIMotionDetector.compute_vehicle_focus_score(crop)
+            if score > best_score:
+                best_score = score
+                best_frame = frm
+        return best_frame
+
     def _run_async_scan(self, trigger_frame: np.ndarray, cam_snapshot: Camera, trigger_mono: float) -> None:
         try:
+            plate_roi = json.loads(cam_snapshot.plate_roi_json)
+            peak_frame = self._pick_best_approach_frame(trigger_frame, plate_roi, trigger_mono)
             result = scan_processor.process_frame(
-                trigger_frame,
+                peak_frame,
                 cam_snapshot,
                 apply_rois=True,
                 bypass_cooldown=False,
@@ -302,7 +323,11 @@ class CameraWorker:
                 self._stop_event.wait(2.0)
                 continue
 
-            cap = cv2.VideoCapture(source)
+            cap = (
+                cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+                if (not is_file and not isinstance(source, int) and str(source).lower().startswith(("rtsp://", "rtsps://", "http://", "https://")))
+                else cv2.VideoCapture(source)
+            )
             if not cap.isOpened():
                 self._set_status("RECONNECTING", f"Unable to open source: {cam.source_url}")
                 cap.release()
@@ -310,6 +335,13 @@ class CameraWorker:
                 continue
 
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            for prop_name, prop_val in (
+                ("CAP_PROP_OPEN_TIMEOUT_MSECS", 5000),
+                ("CAP_PROP_READ_TIMEOUT_MSECS", 5000),
+            ):
+                prop = getattr(cv2, prop_name, None)
+                if prop is not None:
+                    cap.set(prop, prop_val)
             self._set_status("ONLINE")
             frame_count = 0
             fps_window_start = time.monotonic()

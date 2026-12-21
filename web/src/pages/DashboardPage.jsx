@@ -9,6 +9,8 @@ import {
   DoorClosed,
   DoorOpen,
   Eye,
+  FileSpreadsheet,
+  FileText,
   PauseCircle,
   PlayCircle,
   RefreshCw,
@@ -19,7 +21,8 @@ import {
   Signal,
   UserPlus,
 } from 'lucide-react';
-import api, { buildMediaUrl } from '../api/client';
+import api, { buildMediaUrl, downloadAuthenticatedFile } from '../api/client';
+import ColumnSelector, { loadSavedColumns } from '../components/ColumnSelector';
 import MapResidentModal from '../components/MapResidentModal';
 import PaginationBar from '../components/PaginationBar';
 import PlateHistoryModal, { getAccuracyBorderClass } from '../components/PlateHistoryModal';
@@ -48,6 +51,8 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
   const [sortOrder, setSortOrder] = useState('recent'); // recent | oldest
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(15);
+  const [cols, setCols] = useState(() => loadSavedColumns('edgegate_dashboard_cols_v1'));
+  const [exporting, setExporting] = useState('');
   const [showOverlay, setShowOverlay] = useState(true);
   const [busyBarrierId, setBusyBarrierId] = useState(null);
   const [togglingCamId, setTogglingCamId] = useState(null);
@@ -110,6 +115,8 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
             guard_action: latest.guard_action,
             response_time_ms: latest.response_time_ms,
             barrier_action: latest.barrier_action,
+            barrier_error: latest.barrier_error,
+            status_reason: latest.status_reason,
             snapshot_url: latest.snapshot_url,
             snapshot_urls: latest.snapshot_urls,
             plate_crop_url: latest.plate_crop_url,
@@ -208,6 +215,33 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
   useEffect(() => {
     setPage(1);
   }, [scanFilter, vehicleFilter, searchQuery, dateFilter, timeFrom, timeTo, sortOrder]);
+
+  const handleExportDashboard = async (kind, exportAll = false) => {
+    setExporting(`${kind}-${exportAll ? 'all' : 'filt'}`);
+    try {
+      const ext = kind === 'excel' ? 'xlsx' : 'pdf';
+      const params = exportAll
+        ? { sort: sortOrder }
+        : {
+            sort: sortOrder,
+            ...(scanFilter === 'verified' ? { status: 'verified' } : {}),
+            ...(scanFilter === 'unverified' ? { status: 'unverified' } : {}),
+            ...(scanFilter === 'pending' ? { status: 'pending_confirm' } : {}),
+            ...(vehicleFilter !== 'all' ? { vehicle_type: vehicleFilter } : {}),
+            ...(searchQuery.trim() ? { search: searchQuery.trim() } : {}),
+            ...(dateFilter ? { date_from: dateFilter, date_to: dateFilter } : {}),
+            ...(timeFrom ? { time_from: timeFrom } : {}),
+            ...(timeTo ? { time_to: timeTo } : {}),
+          };
+      await downloadAuthenticatedFile(
+        `/api/analysis/export/${kind}`,
+        `EdgeGate_24h_${exportAll ? 'All' : 'Filtered'}.${ext}`,
+        params
+      );
+    } finally {
+      setExporting('');
+    }
+  };
 
   const pagedScans = useMemo(() => {
     const start = (page - 1) * pageSize;
@@ -493,7 +527,7 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
           </div>
 
           <div className="flex flex-wrap items-center gap-2 pt-1">
-            <div className="relative flex-1 min-w-[200px]">
+            <div className="relative flex-1 min-w-[180px]">
               <Search className="h-3.5 w-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
@@ -508,7 +542,7 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
               value={dateFilter}
               onChange={(e) => setDateFilter(e.target.value)}
               title="Filter by specific date"
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
             />
             <input
               type="time"
@@ -528,11 +562,36 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
             <select
               value={sortOrder}
               onChange={(e) => setSortOrder(e.target.value)}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
             >
-              <option value="recent">Sort: Newest First</option>
-              <option value="oldest">Sort: Oldest First</option>
+              <option value="recent">Sort: Newest</option>
+              <option value="oldest">Sort: Oldest</option>
             </select>
+            <ColumnSelector
+              columns={cols}
+              onChange={setCols}
+              storageKey="edgegate_dashboard_cols_v1"
+            />
+            <button
+              type="button"
+              disabled={exporting !== ''}
+              onClick={() => handleExportDashboard('excel', false)}
+              title="Export current filtered detections to Excel (.xlsx)"
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 px-2.5 py-1.5 text-xs font-semibold text-emerald-200"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5" />
+              Excel
+            </button>
+            <button
+              type="button"
+              disabled={exporting !== ''}
+              onClick={() => handleExportDashboard('pdf', false)}
+              title="Export current filtered detections to PDF"
+              className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 px-2.5 py-1.5 text-xs font-semibold text-sky-200"
+            >
+              <FileText className="h-3.5 w-3.5" />
+              PDF
+            </button>
             {(searchQuery || dateFilter || timeFrom || timeTo) && (
               <button
                 type="button"
@@ -551,24 +610,23 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
         </div>
 
         <div className="max-h-[65vh] overflow-auto">
-          <table className="w-full min-w-[1180px] text-left text-xs">
+          <table className="w-full text-left text-xs">
             <thead className="sticky top-0 z-10 bg-slate-950 text-[11px] uppercase text-slate-400 border-b border-slate-800">
               <tr>
-                <th className="px-4 py-3 whitespace-nowrap">Date &amp; Time</th>
-                <th className="px-4 py-3 whitespace-nowrap">License Plate</th>
-                <th className="px-4 py-3 whitespace-nowrap">Vehicle Type</th>
-                <th className="px-4 py-3 whitespace-nowrap">Owner Name</th>
-                <th className="px-4 py-3 whitespace-nowrap">Flat No.</th>
-                <th className="px-4 py-3 whitespace-nowrap">Status &amp; Action</th>
-                <th className="px-4 py-3 whitespace-nowrap">Camera / Gate</th>
-                <th className="px-4 py-3 whitespace-nowrap">Confidence</th>
-                <th className="px-4 py-3 whitespace-nowrap">Images (Main · Marked · Plate)</th>
+                {cols.timestamp && <th className="px-2.5 py-2.5 whitespace-nowrap">Date &amp; Time</th>}
+                {cols.plate_flat && <th className="px-2.5 py-2.5 whitespace-nowrap">Vehicle &amp; Flat</th>}
+                {cols.vehicle_type && <th className="px-2.5 py-2.5 whitespace-nowrap">Type</th>}
+                {cols.owner_name && <th className="px-2.5 py-2.5 whitespace-nowrap">Owner Name</th>}
+                {cols.status_action && <th className="px-2.5 py-2.5 whitespace-nowrap">Status &amp; Action</th>}
+                {cols.camera && <th className="px-2.5 py-2.5 whitespace-nowrap">Camera</th>}
+                {cols.confidence && <th className="px-2.5 py-2.5 whitespace-nowrap">Acc %</th>}
+                {cols.images && <th className="px-2.5 py-2.5 whitespace-nowrap">Images (Main · Marked · Plate)</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800">
               {pagedScans.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="p-8 text-center text-sm text-slate-500">
+                  <td colSpan={Math.max(1, Object.values(cols).filter(Boolean).length)} className="p-8 text-center text-sm text-slate-500">
                     No scan events match this filter in the last 24 hours.
                   </td>
                 </tr>
@@ -584,173 +642,212 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                   const thumbLabels = ['Main', 'Marked', 'Plate'];
                   const tsObj = new Date(scan.timestamp);
                   const tsValid = !Number.isNaN(tsObj.getTime());
+                  const hoverReason =
+                    scan.barrier_error ||
+                    scan.status_reason ||
+                    (scan.barrier_action === 'ERROR'
+                      ? 'Barrier relay communication failed — check Settings or USB/HTTP relay connection'
+                      : '');
 
                   return (
                     <tr
                       key={scan.id}
                       className={isPendingConfirm ? 'bg-amber-500/10' : 'hover:bg-slate-800/35'}
                     >
-                      <td className="px-4 py-3 whitespace-nowrap text-slate-200">
-                        <div className="font-semibold text-white">
-                          {tsValid
-                            ? tsObj.toLocaleDateString(undefined, {
-                                year: 'numeric',
-                                month: 'short',
-                                day: '2-digit',
-                              })
-                            : '—'}
-                        </div>
-                        <div className="font-mono text-[11px] text-emerald-300">
-                          {tsValid
-                            ? tsObj.toLocaleTimeString(undefined, {
-                                hour: '2-digit',
-                                minute: '2-digit',
-                                second: '2-digit',
-                                hour12: true,
-                              })
-                            : '—'}
-                        </div>
-                        <span className="inline-flex items-center gap-1 text-[10px] text-sky-400 mt-0.5">
-                          <Clock className="h-3 w-3" />
-                          {scan.response_time_ms ? `${(scan.response_time_ms / 1000).toFixed(2)}s` : '-'}
-                        </span>
-                      </td>
-
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        {scan.detected_text ? (
-                          <button
-                            type="button"
-                            onClick={() => setSelectedPlateHistory(scan.detected_text)}
-                            title="View plate identity history"
-                            className={`font-mono text-xs font-bold tracking-wider px-2.5 py-1 rounded-lg transition hover:scale-105 ${getAccuracyBorderClass(
-                              scan.confidence
-                            )}`}
-                          >
-                            {scan.detected_text}
-                          </button>
-                        ) : (
-                          <span className="font-mono text-[11px] font-bold px-2.5 py-1 rounded-lg border-2 border-rose-500 bg-rose-500/15 text-rose-200">
-                            UNREADABLE
+                      {cols.timestamp && (
+                        <td className="px-2.5 py-2 whitespace-nowrap text-slate-200">
+                          <div className="font-semibold text-white">
+                            {tsValid
+                              ? tsObj.toLocaleDateString(undefined, {
+                                  year: 'numeric',
+                                  month: 'short',
+                                  day: '2-digit',
+                                })
+                              : '—'}
+                          </div>
+                          <div className="font-mono text-[11px] text-emerald-300">
+                            {tsValid
+                              ? tsObj.toLocaleTimeString(undefined, {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                  second: '2-digit',
+                                  hour12: true,
+                                })
+                              : '—'}
+                          </div>
+                          <span className="inline-flex items-center gap-1 text-[10px] text-sky-400">
+                            <Clock className="h-3 w-3" />
+                            {scan.response_time_ms ? `${(scan.response_time_ms / 1000).toFixed(2)}s` : '-'}
                           </span>
-                        )}
-                      </td>
+                        </td>
+                      )}
 
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        <span className="inline-flex items-center rounded-md border border-slate-700 bg-slate-800/80 px-2 py-0.5 text-[11px] font-semibold text-sky-200">
-                          {scan.vehicle_type || 'Unknown'}
-                        </span>
-                      </td>
-
-                      <td className="px-4 py-3">
-                        {scan.member_name ? (
-                          <span className="font-medium text-emerald-300">{scan.member_name}</span>
-                        ) : (
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-slate-400">Non-Member</span>
-                            {scan.detected_text && (
+                      {cols.plate_flat && (
+                        <td className="px-2.5 py-2 whitespace-nowrap">
+                          <div className="flex flex-col items-start gap-1">
+                            {scan.detected_text ? (
                               <button
                                 type="button"
-                                onClick={() => setMapPlateTarget(scan.detected_text)}
-                                className="inline-flex items-center gap-1 rounded bg-sky-500/20 hover:bg-sky-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300"
+                                onClick={() => setSelectedPlateHistory(scan.detected_text)}
+                                title="View plate identity history"
+                                className={`font-mono text-xs font-bold tracking-wider px-2 py-0.5 rounded-md transition hover:scale-105 ${getAccuracyBorderClass(
+                                  scan.confidence
+                                )}`}
                               >
-                                <UserPlus className="h-3 w-3" />
-                                Map
+                                {scan.detected_text}
                               </button>
+                            ) : (
+                              <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded-md border border-rose-500 bg-rose-500/15 text-rose-200">
+                                UNREADABLE
+                              </span>
                             )}
+                            <div className="flex items-center gap-1.5 text-[11px]">
+                              <span className="font-semibold text-slate-200">
+                                {scan.flat_number ? `Flat ${scan.flat_number}` : 'Non-Member'}
+                              </span>
+                              {!scan.member_name && scan.detected_text && !cols.owner_name && (
+                                <button
+                                  type="button"
+                                  onClick={() => setMapPlateTarget(scan.detected_text)}
+                                  className="inline-flex items-center gap-0.5 rounded bg-sky-500/20 hover:bg-sky-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300"
+                                >
+                                  <UserPlus className="h-2.5 w-2.5" />
+                                  Map
+                                </button>
+                              )}
+                            </div>
                           </div>
-                        )}
-                      </td>
+                        </td>
+                      )}
 
-                      <td className="px-4 py-3 whitespace-nowrap font-semibold text-white">
-                        {scan.flat_number || '-'}
-                      </td>
+                      {cols.vehicle_type && (
+                        <td className="px-2.5 py-2 whitespace-nowrap">
+                          <span className="inline-flex items-center rounded-md border border-slate-700 bg-slate-800/80 px-2 py-0.5 text-[11px] font-semibold text-sky-200">
+                            {scan.vehicle_type || 'Unknown'}
+                          </span>
+                        </td>
+                      )}
 
-                      <td className="px-4 py-3 space-y-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
+                      {cols.owner_name && (
+                        <td className="px-2.5 py-2 whitespace-nowrap">
+                          {scan.member_name ? (
+                            <span className="font-medium text-emerald-300">{scan.member_name}</span>
+                          ) : (
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-slate-400">Non-Member</span>
+                              {scan.detected_text && (
+                                <button
+                                  type="button"
+                                  onClick={() => setMapPlateTarget(scan.detected_text)}
+                                  className="inline-flex items-center gap-1 rounded bg-sky-500/20 hover:bg-sky-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300"
+                                >
+                                  <UserPlus className="h-3 w-3" />
+                                  Map
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                      )}
+
+                      {cols.status_action && (
+                        <td className="px-2.5 py-2 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span
+                              title={hoverReason || undefined}
+                              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                                scan.is_verified
+                                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                  : 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
+                              }`}
+                            >
+                              {scan.is_verified ? <ShieldCheck className="h-3 w-3" /> : <ShieldX className="h-3 w-3" />}
+                              {scan.is_verified ? 'VERIFIED' : 'NOT_VERIFIED'}
+                            </span>
+                            <StatusBadge value={scan.barrier_action} title={hoverReason} />
+                          </div>
+                          <div
+                            title={hoverReason || undefined}
+                            className="text-[10px] text-slate-400 truncate max-w-[170px]"
+                          >
+                            {scan.log_tag || scan.scan_status}
+                          </div>
+                          {isPendingConfirm && (
+                            <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                              <button
+                                type="button"
+                                onClick={() => handleGuardDecision(scan.id, 'confirm')}
+                                className="inline-flex items-center gap-1 rounded bg-emerald-500 hover:bg-emerald-400 px-2 py-0.5 text-[10px] font-bold text-slate-950"
+                              >
+                                <CheckCircle2 className="h-3 w-3" />
+                                Confirm Open
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleGuardDecision(scan.id, 'reject')}
+                                className="rounded border border-rose-500/50 bg-rose-500/15 hover:bg-rose-500/25 px-2 py-0.5 text-[10px] font-semibold text-rose-200"
+                              >
+                                Reject
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      )}
+
+                      {cols.camera && (
+                        <td className="px-2.5 py-2 whitespace-nowrap">
+                          <div className="text-slate-200 font-medium">{scan.camera_name}</div>
                           <span
-                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
-                              scan.is_verified
-                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                                : 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
+                            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold mt-0.5 ${
+                              isExit ? 'bg-amber-500/20 text-amber-300' : 'bg-sky-500/20 text-sky-300'
                             }`}
                           >
-                            {scan.is_verified ? <ShieldCheck className="h-3 w-3" /> : <ShieldX className="h-3 w-3" />}
-                            {scan.is_verified ? 'VERIFIED' : 'NOT_VERIFIED'}
+                            {isExit ? <ArrowUpRight className="h-2.5 w-2.5" /> : <ArrowDownLeft className="h-2.5 w-2.5" />}
+                            {isExit ? 'EXIT' : 'ENTRY'}
                           </span>
-                          <StatusBadge value={scan.barrier_action} />
-                        </div>
-                        <div className="text-[10px] text-slate-400">
-                          {scan.log_tag || scan.scan_status}
-                        </div>
-                        {isPendingConfirm && (
-                          <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                            <button
-                              type="button"
-                              onClick={() => handleGuardDecision(scan.id, 'confirm')}
-                              className="inline-flex items-center gap-1 rounded bg-emerald-500 hover:bg-emerald-400 px-2 py-0.5 text-[10px] font-bold text-slate-950"
-                            >
-                              <CheckCircle2 className="h-3 w-3" />
-                              Confirm Open
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleGuardDecision(scan.id, 'reject')}
-                              className="rounded border border-rose-500/50 bg-rose-500/15 hover:bg-rose-500/25 px-2 py-0.5 text-[10px] font-semibold text-rose-200"
-                            >
-                              Reject
-                            </button>
+                        </td>
+                      )}
+
+                      {cols.confidence && (
+                        <td className="px-2.5 py-2 whitespace-nowrap">
+                          <span
+                            className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                              pct > 80
+                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                : pct >= 50
+                                  ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                                  : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                            }`}
+                          >
+                            {pct}%
+                          </span>
+                        </td>
+                      )}
+
+                      {cols.images && (
+                        <td className="px-2.5 py-2 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {rawUrls.slice(0, 3).map((u, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={() => setLightboxState({ scan, index: idx })}
+                                title={`Click to preview: ${thumbLabels[idx] || `Image ${idx + 1}`}`}
+                                className="group relative shrink-0 rounded overflow-hidden border border-slate-700 hover:border-emerald-400 bg-slate-950 focus:outline-none"
+                              >
+                                <img
+                                  src={buildMediaUrl(u)}
+                                  alt={thumbLabels[idx] || `Img ${idx + 1}`}
+                                  className="h-11 w-16 min-w-[64px] object-contain bg-slate-950"
+                                />
+                                <span className="absolute bottom-0 inset-x-0 bg-slate-950/85 text-[8px] font-semibold text-slate-200 text-center leading-tight py-0.5">
+                                  {thumbLabels[idx]}
+                                </span>
+                              </button>
+                            ))}
                           </div>
-                        )}
-                      </td>
-
-                      <td className="px-4 py-3">
-                        <div className="text-slate-200 font-medium">{scan.camera_name}</div>
-                        <span
-                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold mt-0.5 ${
-                            isExit ? 'bg-amber-500/20 text-amber-300' : 'bg-sky-500/20 text-sky-300'
-                          }`}
-                        >
-                          {isExit ? <ArrowUpRight className="h-2.5 w-2.5" /> : <ArrowDownLeft className="h-2.5 w-2.5" />}
-                          {isExit ? 'EXIT' : 'ENTRY'}
-                        </span>
-                      </td>
-
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        <span
-                          className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
-                            pct > 80
-                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                              : pct >= 50
-                                ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-                                : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
-                          }`}
-                        >
-                          {pct}%
-                        </span>
-                      </td>
-
-                      <td className="px-4 py-3 whitespace-nowrap">
-                        <div className="flex items-center gap-2 shrink-0">
-                          {rawUrls.slice(0, 3).map((u, idx) => (
-                            <button
-                              key={idx}
-                              type="button"
-                              onClick={() => setLightboxState({ scan, index: idx })}
-                              title={`Click to preview: ${thumbLabels[idx] || `Image ${idx + 1}`}`}
-                              className="group relative shrink-0 rounded-md overflow-hidden border border-slate-700 hover:border-emerald-400 bg-slate-950 focus:outline-none"
-                            >
-                              <img
-                                src={buildMediaUrl(u)}
-                                alt={thumbLabels[idx] || `Img ${idx + 1}`}
-                                className="h-14 w-20 min-w-[80px] object-contain bg-slate-950"
-                              />
-                              <span className="absolute bottom-0 inset-x-0 bg-slate-950/85 text-[9px] font-semibold text-slate-200 text-center leading-tight py-0.5">
-                                {thumbLabels[idx]}
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      </td>
+                        </td>
+                      )}
                     </tr>
                   );
                 })

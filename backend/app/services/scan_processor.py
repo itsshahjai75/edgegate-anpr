@@ -455,6 +455,45 @@ class ScanProcessor:
         windshield_crop = crop_normalized_roi(frame_bgr, windshield_roi) if apply_rois else frame_bgr
 
         with SessionLocal() as db:
+            vehicle_only_mode = self._load_vehicle_only_mode(db)
+            company_templates = self._load_company_templates(db)
+
+            # Fast pre-OCR vehicle & plate gate on live motion triggers: skips walking humans & empty/far motion in <15ms
+            if (
+                source_label == "ROI_MOTION_TRIGGER"
+                and vehicle_only_mode
+                and not company_templates
+                and not plate_recognizer.has_plate_candidate(plate_crop_region)
+            ):
+                self._mark_cooldown(
+                    camera.id,
+                    gate_name=camera.gate_name,
+                    cooldown_seconds=min(2, max(1, camera.cooldown_seconds)),
+                    frame_sig=frame_sig,
+                )
+                barrier_state = barrier_controller.get_state(camera.id)
+                trace_logger.log(
+                    "SKIP_NON_VEHICLE",
+                    f"Cam#{camera.id} ({camera.name}) skipped non-vehicle/human ROI motion pre-OCR",
+                    trace_id=trace_id,
+                )
+                return {
+                    "cooldown_blocked": False,
+                    "skipped_non_vehicle": True,
+                    "camera_id": camera.id,
+                    "camera_name": camera.name,
+                    "camera_type": cam_type,
+                    "scan_status": "IGNORED_NON_VEHICLE",
+                    "match_type": "NONE",
+                    "detected_text": None,
+                    "matched_company": None,
+                    "confidence": 0.0,
+                    "barrier_action": barrier_state["status"],
+                    "barrier_status": barrier_state["status"],
+                    "scan_log_id": None,
+                    "snapshot_url": None,
+                }
+
             active_vehicles = (
                 db.query(Vehicle)
                 .options(selectinload(Vehicle.resident))
@@ -463,9 +502,8 @@ class ScanProcessor:
             )
             plate_map = {v.plate_number: v for v in active_vehicles}
             authorized_plates = set(plate_map.keys())
-            company_templates = self._load_company_templates(db)
 
-            # 1. Plate Detection + PaddleOCR
+            # 1. Plate Detection + Lightweight Mobile PaddleOCR
             t_ocr0 = time.perf_counter()
             plate_res = plate_recognizer.recognize_plate(
                 plate_crop_region, authorized_plates=authorized_plates
@@ -501,7 +539,6 @@ class ScanProcessor:
 
             auto_open_thr, guard_confirm_thr = self._load_gate_thresholds(db)
             low_accuracy_action, global_hold_seconds = self._load_gate_behavior(db)
-            vehicle_only_mode = self._load_vehicle_only_mode(db)
 
             # 2. 5-Angle Company Logo Matcher (skipped if plate already qualifies for auto-open)
             t_logo0 = time.perf_counter()
@@ -527,24 +564,23 @@ class ScanProcessor:
                 )
             logo_ms = round((time.perf_counter() - t_logo0) * 1000.0, 2)
 
-            # Vehicle-only filter on live ROI motion triggers: ignore pedestrians/shadows without plate or logo
+            # Vehicle-only filter on live ROI motion triggers: do not log pedestrians, distant half-cars, or 0% unreadable motion
             if (
                 source_label == "ROI_MOTION_TRIGGER"
                 and vehicle_only_mode
                 and not plate_res.detected
                 and not logo_res.matched
-                and not plate_recognizer.has_plate_candidate(plate_crop_region)
             ):
                 self._mark_cooldown(
                     camera.id,
                     gate_name=camera.gate_name,
-                    cooldown_seconds=min(3, max(1, camera.cooldown_seconds)),
+                    cooldown_seconds=min(2, max(1, camera.cooldown_seconds)),
                     frame_sig=frame_sig,
                 )
                 barrier_state = barrier_controller.get_state(camera.id)
                 trace_logger.log(
                     "SKIP_NON_VEHICLE",
-                    f"Cam#{camera.id} ({camera.name}) ignored non-vehicle/human ROI motion (vehicle_only_mode=True)",
+                    f"Cam#{camera.id} ({camera.name}) ignored non-vehicle/unreadable ROI motion (vehicle_only_mode=True)",
                     trace_id=trace_id,
                 )
                 return {
@@ -684,6 +720,32 @@ class ScanProcessor:
 
             bar_ms = round((time.perf_counter() - t_bar0) * 1000.0, 2)
             driver_results = (barrier_res or {}).get("driver_results", [])
+            current_bar_state = barrier_controller.get_state(camera.id)
+            barrier_error: Optional[str] = (barrier_res or {}).get("error") or (
+                current_bar_state.get("last_error") if barrier_action == "ERROR" else None
+            )
+            if barrier_action == "ERROR":
+                status_reason = (
+                    f"Barrier Relay Error: {barrier_error or 'Relay/COM port unreachable or misconfigured'}"
+                )
+            elif scan_status == "AUTHORIZED_PLATE":
+                status_reason = (
+                    f"Verified Member ({member_name or 'Resident'}, Flat {flat_number or '-'}) — Auto Opened"
+                    if has_barrier
+                    else "Verified Member — Monitor Only"
+                )
+            elif scan_status == "AUTHORIZED_LOGO":
+                status_reason = f"Verified Company Logo ({matched_company}) — Auto Opened"
+            elif scan_status == "PENDING_GUARD_CONFIRM":
+                status_reason = (
+                    f"Confidence {round(confidence * 100)}% below auto-open threshold — Waiting for guard/remote confirm"
+                )
+            elif plate_res.detected and not is_member_matched:
+                status_reason = (
+                    f"Plate {plate_res.plate_text} detected ({round(confidence * 100)}%) — Non-Member (not in Vehicles list)"
+                )
+            else:
+                status_reason = "No readable number plate detected in frame"
 
             self._mark_cooldown(
                 camera.id,
@@ -734,6 +796,8 @@ class ScanProcessor:
                 "is_verified": is_verified,
                 "is_member_matched": is_member_matched,
                 "guard_action": guard_action,
+                "barrier_error": barrier_error,
+                "status_reason": status_reason,
                 "thresholds": {
                     "auto_open_threshold": auto_open_thr,
                     "guard_confirm_threshold": guard_confirm_thr,
@@ -797,6 +861,8 @@ class ScanProcessor:
                 "is_verified": is_verified,
                 "is_member_matched": is_member_matched,
                 "guard_action": guard_action,
+                "barrier_error": barrier_error,
+                "status_reason": status_reason,
                 "thresholds": {
                     "auto_open_threshold": auto_open_thr,
                     "guard_confirm_threshold": guard_confirm_thr,

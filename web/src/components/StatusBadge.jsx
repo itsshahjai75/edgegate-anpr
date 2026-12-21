@@ -28,14 +28,17 @@ const STYLES = {
   COOLDOWN: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
 };
 
-export default function StatusBadge({ value, className = '' }) {
+export default function StatusBadge({ value, title = '', className = '' }) {
   const key = (value || 'UNKNOWN').toUpperCase();
   const style = STYLES[key] || 'bg-slate-700/40 text-slate-300 border-slate-600/50';
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold tracking-wide ${style} ${className}`}
+      title={title || undefined}
+      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold tracking-wide ${
+        title ? 'cursor-help' : ''
+      } ${style} ${className}`}
     >
-      <span className="h-1.5 w-1.5 rounded-full bg-current" />
+      <span className="h-1.5 w-1.5 rounded-full bg-current shrink-0" />
       {key.replaceAll('_', ' ')}
     </span>
   );

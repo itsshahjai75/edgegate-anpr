@@ -396,6 +396,7 @@ def export_analysis_excel(
         "Response Time (ms)",
         "Status",
         "Barrier Action",
+        "Reason / Error Details",
     ]
     ws.append(headers)
     header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
@@ -407,6 +408,8 @@ def export_analysis_excel(
         cell.alignment = Alignment(horizontal="center")
 
     for r in rows:
+        ser = serialize_scan_row(r)
+        reason = ser.get("barrier_error") or ser.get("status_reason") or ""
         ws.append(
             [
                 r.id,
@@ -424,6 +427,7 @@ def export_analysis_excel(
                 round(float(r.response_time_ms or 0.0), 1),
                 r.scan_status,
                 r.barrier_action,
+                reason,
             ]
         )
 

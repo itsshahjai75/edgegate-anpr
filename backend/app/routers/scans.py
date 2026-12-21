@@ -88,6 +88,8 @@ def serialize_scan_row(row: ScanLog) -> dict:
         "log_tag": compute_log_tag(row),
         "response_time_ms": float(getattr(row, "response_time_ms", 0.0) or 0.0),
         "barrier_action": row.barrier_action,
+        "barrier_error": details.get("barrier_error"),
+        "status_reason": details.get("status_reason"),
         "snapshot_url": f"/api/scans/{row.id}/snapshot" if row.snapshot_path else None,
         "snapshot_urls": snapshot_urls,
         "plate_crop_url": (
