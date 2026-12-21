@@ -41,6 +41,7 @@ from app.services.alert_dispatcher import alert_dispatcher
 from app.services.camera_manager import camera_manager
 from app.services.plate_recognizer import plate_recognizer
 from app.services.retention_manager import retention_manager
+from app.services.service_control import is_service_enabled
 from app.services.trace_logger import trace_logger
 from app.services.tunnel_manager import tunnel_manager
 from app.services.ws_hub import ws_hub
@@ -76,7 +77,8 @@ async def lifespan(_app: FastAPI):
         f"logs_dir={LOGS_DIR.resolve()}",
     )
     ws_hub.set_event_loop(asyncio.get_running_loop())
-    threading.Thread(target=plate_recognizer.warmup, name="ocr-warmup", daemon=True).start()
+    if is_service_enabled():
+        threading.Thread(target=plate_recognizer.warmup, name="ocr-warmup", daemon=True).start()
     retention_manager.start()
     camera_manager.start_all()
     camera_manager.start_health_monitor()

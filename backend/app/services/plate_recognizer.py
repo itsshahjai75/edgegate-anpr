@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import os
 import re
@@ -25,10 +26,13 @@ LOCAL_PADDLEX_DIR.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(LOCAL_PADDLEX_DIR))
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 os.environ.setdefault("FLAGS_use_mkldnn", "0")
+os.environ.setdefault("FLAGS_eager_delete_tensor_gb", "0.0")
+os.environ.setdefault("FLAGS_memory_fraction_of_eager_deletion", "1.0")
+os.environ.setdefault("FLAGS_fraction_of_cpu_memory_to_use", "0.25")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-cv2.setNumThreads(2)
+cv2.setNumThreads(1)
 
 YOLO_PLATE_ONNX_PATH = BASE_DIR / "models" / "plate_yolov8n.onnx"
 
@@ -54,6 +58,7 @@ class PlateRecognizer:
         self._ocr_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="paddle-ocr"
         )
+        self._infer_count = 0
         self._yolo_session = None
         self._yolo_input_name: Optional[str] = None
         self._load_optional_yolo()
@@ -90,6 +95,7 @@ class PlateRecognizer:
                 logger.info("Initialized offline PaddleOCR engine")
         dummy = np.full((64, 180, 3), 240, dtype=np.uint8)
         self._ocr.predict(dummy)
+        gc.collect()
 
     def warmup(self) -> None:
         """Pre-load PaddleOCR models on the dedicated OCR worker thread."""
@@ -101,7 +107,11 @@ class PlateRecognizer:
     def _predict_on_worker(self, prepared: np.ndarray):
         if self._ocr is None:
             self._init_and_warmup_on_worker()
-        return self._ocr.predict(prepared)
+        out = self._ocr.predict(prepared)
+        self._infer_count += 1
+        if self._infer_count % 20 == 0:
+            gc.collect()
+        return out
 
     def _load_optional_yolo(self) -> None:
         if YOLO_PLATE_ONNX_PATH.exists():

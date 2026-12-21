@@ -10,7 +10,7 @@ if not exist "%SRC_DIR%EdgeGateANPR.exe" (
     exit /b 1
 )
 
-echo === EdgeGate ANPR Unified Setup v2.1.1 (Desktop + Web Server + Mobile API) ===
+echo === EdgeGate ANPR Unified Setup v2.1.2 (Desktop + Web Server + Mobile API) ===
 echo Note: Existing database, cameras, vehicles, and license settings are safely preserved on upgrade.
 echo [1/4] Stopping any existing EdgeGate ANPR background process...
 taskkill /F /IM EdgeGateANPR.exe >nul 2>&1

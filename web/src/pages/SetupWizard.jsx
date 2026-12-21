@@ -4,16 +4,19 @@ import {
   CheckCircle2,
   ChevronRight,
   Cpu,
+  Globe,
+  Server,
   ShieldCheck,
   Sliders,
   Wifi,
 } from 'lucide-react';
-import api, { buildMediaUrl, setAuthSession } from '../api/client';
+import api, { buildMediaUrl, getSavedServerUrl, setAuthSession, setSavedServerUrl } from '../api/client';
 
 export default function SetupWizard({ onCompleted }) {
   const [step, setStep] = useState(1);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [remoteServerInput, setRemoteServerInput] = useState(() => getSavedServerUrl() || '');
 
   // Step 1: Admin credentials
   const [username, setUsername] = useState('admin');
@@ -196,8 +199,42 @@ export default function SetupWizard({ onCompleted }) {
 
           {step === 1 && (
             <form onSubmit={handleCreateAdmin} className="space-y-4">
+              <div className="rounded-xl border border-sky-500/35 bg-sky-950/25 p-3.5 space-y-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-sky-200">
+                  <Server className="h-4 w-4 text-sky-400" />
+                  Connecting to an Existing Dedicated ANPR Server IP? (Zero Local AI RAM)
+                </div>
+                <p className="text-[11px] text-slate-300">
+                  If EdgeGate ANPR &amp; cameras already run on another server/NVR host, enter its Server URL below instead of creating a new local database on this PC:
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="text"
+                    value={remoteServerInput}
+                    onChange={(e) => setRemoteServerInput(e.target.value)}
+                    placeholder="http://192.168.1.50:18472"
+                    className="flex-1 min-w-[200px] rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      let url = remoteServerInput.trim().replace(/\/+$/, '');
+                      if (!url) return;
+                      if (!/^https?:\/\//i.test(url)) url = `http://${url}`;
+                      if (!/:\d+$/.test(url) && !url.startsWith('https://')) url = `${url}:18472`;
+                      setSavedServerUrl(url);
+                      window.location.reload();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 px-3 py-1.5 text-xs font-bold text-slate-950"
+                  >
+                    <Globe className="h-3.5 w-3.5" />
+                    Connect to Server IP
+                  </button>
+                </div>
+              </div>
+
               <div>
-                <h2 className="text-base font-semibold text-white">Create Administrator Account</h2>
+                <h2 className="text-base font-semibold text-white">Or Setup This Machine as Local Edge Server</h2>
                 <p className="text-sm text-slate-400 mt-1">
                   No default passwords exist. Set your local Admin ID and password to secure this Edge Server.
                 </p>

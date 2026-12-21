@@ -31,7 +31,7 @@ from typing import Optional
 DEFAULT_PORT = 18472
 APP_DISPLAY_NAME = "EdgeGate ANPR & Boom Barrier"
 APP_PUBLISHER = "EdgeGate Security Systems"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 WIN_UNINSTALL_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\EdgeGateANPR"
 WIN_RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 WIN_TASK_NAME = "EdgeGateANPR24x7"
@@ -628,10 +628,30 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     parser.add_argument("--quiet", action="store_true", help="Suppress uninstall completion popup.")
     parser.add_argument("--port", type=int, default=None, help="Explicit preferred port")
+    parser.add_argument(
+        "--remote-server",
+        type=str,
+        default=None,
+        help="Connect as thin desktop viewer to Dedicated Server IP/URL (disables local AI/camera RAM).",
+    )
+    parser.add_argument(
+        "--use-local-server",
+        action="store_true",
+        help="Clear saved remote server URL and run EdgeGate locally.",
+    )
     args = parser.parse_args(argv)
 
     if args.uninstall_windows:
         return perform_windows_full_uninstall(quiet=args.quiet)
+
+    if platform.system() == "Windows":
+        try:
+            # Keep background ANPR from starving client's foreground desktop apps (BELOW_NORMAL_PRIORITY_CLASS)
+            ctypes.windll.kernel32.SetPriorityClass(
+                ctypes.windll.kernel32.GetCurrentProcess(), 0x00004000
+            )
+        except Exception:
+            pass
 
     bundle_root = resolve_bundle_root()
     app_data = get_app_data_root()
@@ -642,6 +662,23 @@ def main(argv: Optional[list[str]] = None) -> int:
     storage_dir.mkdir(parents=True, exist_ok=True)
     logs_dir.mkdir(parents=True, exist_ok=True)
     _ensure_stdio_streams(logs_dir)
+
+    cfg_desktop = load_desktop_config(app_data)
+    if args.use_local_server:
+        cfg_desktop.pop("remote_server_url", None)
+        save_desktop_config(app_data, cfg_desktop)
+    elif args.remote_server:
+        remote_clean = args.remote_server.strip().rstrip("/")
+        if remote_clean and not remote_clean.startswith(("http://", "https://")):
+            remote_clean = f"http://{remote_clean}"
+        if remote_clean:
+            cfg_desktop["remote_server_url"] = remote_clean
+            save_desktop_config(app_data, cfg_desktop)
+
+    saved_remote = str(cfg_desktop.get("remote_server_url") or "").strip()
+    if saved_remote and not args.install_windows and not args.install_check and not args.headless_server:
+        open_app_window(saved_remote)
+        return 0
 
     if args.install_windows:
         exe_path = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else Path(__file__).resolve()
@@ -670,6 +707,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     os.environ.setdefault("ANPR_LOGS_DIR", str(logs_dir))
     os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
     os.environ.setdefault("FLAGS_use_mkldnn", "0")
+    os.environ.setdefault("FLAGS_eager_delete_tensor_gb", "0.0")
+    os.environ.setdefault("FLAGS_memory_fraction_of_eager_deletion", "1.0")
+    os.environ.setdefault("FLAGS_fraction_of_cpu_memory_to_use", "0.25")
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     os.environ.setdefault("MKL_NUM_THREADS", "1")
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")

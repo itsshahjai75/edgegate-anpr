@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import os
@@ -85,7 +86,7 @@ class CameraWorker:
         self._jpeg_cache_seq: int = -1
         self._jpeg_cache_overlay: Optional[bytes] = None
         self._jpeg_cache_plain: Optional[bytes] = None
-        self._frame_ring: deque[tuple[float, np.ndarray]] = deque(maxlen=8)
+        self._frame_ring: deque[tuple[float, np.ndarray]] = deque(maxlen=3)
         self._last_ring_mono: float = 0.0
         self._scan_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix=f"cam-scan-{camera_id}"
@@ -118,12 +119,23 @@ class CameraWorker:
         )
         self._thread.start()
 
+    def _clear_buffers(self) -> None:
+        """Release cached frame & JPEG memory immediately when camera pauses/stops."""
+        with self._frame_lock:
+            self._latest_frame = None
+            self._frame_ring.clear()
+            self._jpeg_cache_overlay = None
+            self._jpeg_cache_plain = None
+            self._jpeg_cache_seq = -1
+        self._motion_detector.reset(self.camera_id)
+
     def stop(self) -> None:
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=3.0)
             self._thread = None
         self._scan_executor.shutdown(wait=False, cancel_futures=True)
+        self._clear_buffers()
         self._set_status("PAUSED")
 
     def _compute_connectivity(self) -> tuple[str, bool]:
@@ -305,6 +317,7 @@ class CameraWorker:
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             if not is_service_enabled():
+                self._clear_buffers()
                 self._set_status("SERVICE_PAUSED")
                 self._stop_event.wait(1.0)
                 continue
@@ -313,6 +326,7 @@ class CameraWorker:
                 cam = db.query(Camera).filter(Camera.id == self.camera_id).first()
 
             if cam is None or not cam.is_active:
+                self._clear_buffers()
                 self._set_status("PAUSED")
                 self._stop_event.wait(1.0)
                 continue
@@ -344,9 +358,11 @@ class CameraWorker:
                     cap.set(prop, prop_val)
             self._set_status("ONLINE")
             frame_count = 0
+            loop_ticks = 0
             fps_window_start = time.monotonic()
             last_ai_check = 0.0
             last_db_refresh = 0.0
+            last_store_mono = 0.0
             plate_roi = json.loads(cam.plate_roi_json)
             windshield_roi = json.loads(cam.windshield_roi_json)
 
@@ -365,10 +381,23 @@ class CameraWorker:
                         self._set_status("RECONNECTING", "Stream read failed; reconnecting")
                         break
 
+                    loop_ticks += 1
+                    now = time.monotonic()
+                    # Pace heavy 25-60fps streams to ~12fps processing & downscale >1280px frames to cut 4K RAM by ~9x
+                    if (now - last_store_mono) < 0.08:
+                        continue
+                    last_store_mono = now
+
                     h, w = frame.shape[:2]
                     self._resolution = f"{w}x{h}"
+                    if w > 1280:
+                        scale_cap = 1280.0 / float(w)
+                        frame = cv2.resize(
+                            frame,
+                            (1280, max(1, int(h * scale_cap))),
+                            interpolation=cv2.INTER_AREA,
+                        )
                     frame_count += 1
-                    now = time.monotonic()
                     elapsed = now - fps_window_start
                     if elapsed >= 1.0:
                         self._fps = frame_count / elapsed
@@ -378,11 +407,14 @@ class CameraWorker:
                     with self._frame_lock:
                         self._latest_frame = frame
                         self._frame_seq += 1
-                        if now - self._last_ring_mono >= 0.09:
+                        if now - self._last_ring_mono >= 0.12:
                             self._frame_ring.append((now, frame))
                             self._last_ring_mono = now
                         self._last_frame_at = iso_utc_now()
                         self._last_frame_mono = now
+
+                    if loop_ticks % 300 == 0:
+                        gc.collect()
 
                     if now - last_db_refresh >= 1.5:
                         last_db_refresh = now

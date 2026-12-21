@@ -49,6 +49,11 @@ export default function CamerasPage({ serviceStatus }) {
   const [usbPortsText, setUsbPortsText] = useState('COM17');
   const [relayPolicy, setRelayPolicy] = useState('ANY');
   const [reverseSensorUrl, setReverseSensorUrl] = useState('');
+  const [nvrBrand, setNvrBrand] = useState('cpplus_sub');
+  const [nvrIp, setNvrIp] = useState('192.168.1.200');
+  const [nvrChannel, setNvrChannel] = useState(1);
+  const [nvrUser, setNvrUser] = useState('admin');
+  const [nvrPass, setNvrPass] = useState('');
   const [testResults, setTestResults] = useState({});
   const [modalPreviewLive, setModalPreviewLive] = useState(false);
   const [modalProbe, setModalProbe] = useState(null);
@@ -659,6 +664,74 @@ export default function CamerasPage({ serviceStatus }) {
                 <p className="text-[10px] text-slate-400">
                   20-25 km/h Tip: Set camera shutter to 1/1000s and 25+ FPS for razor-sharp plate capture.
                 </p>
+              </div>
+
+              <div className="rounded-xl border border-sky-500/30 bg-sky-950/20 p-3 space-y-2">
+                <div className="text-xs font-semibold text-sky-200">
+                  Quick NVR / CP Plus Stream Builder (Use NVR IP + Channel — Sub-Stream Saves ~4x RAM/CPU)
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                  <select
+                    value={nvrBrand}
+                    onChange={(e) => setNvrBrand(e.target.value)}
+                    className="col-span-2 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-white"
+                  >
+                    <option value="cpplus_sub">CP Plus / Dahua NVR (Sub-Stream · Low RAM)</option>
+                    <option value="cpplus_main">CP Plus / Dahua NVR (Main Stream · HD)</option>
+                    <option value="hik_sub">Hikvision NVR (Sub-Stream · Low RAM)</option>
+                    <option value="hik_main">Hikvision NVR (Main Stream · HD)</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={nvrIp}
+                    onChange={(e) => setNvrIp(e.target.value)}
+                    placeholder="NVR IP (192.168.1.200)"
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs font-mono text-white"
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    max={64}
+                    value={nvrChannel}
+                    onChange={(e) => setNvrChannel(Number(e.target.value) || 1)}
+                    placeholder="Ch #"
+                    title="NVR Channel Number"
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ch = Math.max(1, Number(nvrChannel) || 1);
+                      const u = encodeURIComponent(nvrUser || 'admin');
+                      const p = nvrPass ? `:${encodeURIComponent(nvrPass)}` : '';
+                      const auth = `${u}${p}@`;
+                      let path = `cam/realmonitor?channel=${ch}&subtype=1`;
+                      if (nvrBrand === 'cpplus_main') path = `cam/realmonitor?channel=${ch}&subtype=0`;
+                      else if (nvrBrand === 'hik_sub') path = `Streaming/Channels/${ch}02`;
+                      else if (nvrBrand === 'hik_main') path = `Streaming/Channels/${ch}01`;
+                      setForm({ ...form, source_url: `rtsp://${auth}${nvrIp.trim()}:554/${path}` });
+                    }}
+                    className="rounded-lg bg-sky-500 hover:bg-sky-400 px-2.5 py-1.5 text-xs font-bold text-slate-950"
+                  >
+                    Apply NVR URL
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={nvrUser}
+                    onChange={(e) => setNvrUser(e.target.value)}
+                    placeholder="NVR Username (admin)"
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white"
+                  />
+                  <input
+                    type="password"
+                    value={nvrPass}
+                    onChange={(e) => setNvrPass(e.target.value)}
+                    placeholder="NVR Password"
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white"
+                  />
+                </div>
               </div>
 
               <div>
