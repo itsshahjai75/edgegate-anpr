@@ -5,6 +5,7 @@ import api, {
   setAuthSession,
   setSavedServerUrl,
 } from '../api/client';
+import { BUILD_DATE, WEB_VERSION } from '../version';
 
 export default function LoginPage({ onLoginSuccess, onServerUrlChanged }) {
   const [username, setUsername] = useState('');
@@ -133,6 +134,10 @@ export default function LoginPage({ onLoginSuccess, onServerUrlChanged }) {
               </p>
             </div>
           )}
+        </div>
+
+        <div className="mt-4 text-center text-[11px] font-mono text-slate-500">
+          Web Console v{WEB_VERSION} · Build {BUILD_DATE} · EdgeGate Security Systems
         </div>
       </div>
     </div>

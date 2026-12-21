@@ -34,6 +34,7 @@ import SettingsPage from './pages/SettingsPage';
 import SetupWizard from './pages/SetupWizard';
 import TestLabPage from './pages/TestLabPage';
 import VehiclesPage from './pages/VehiclesPage';
+import { WEB_VERSION } from './version';
 
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -61,6 +62,7 @@ export default function App() {
   const [togglingService, setTogglingService] = useState(false);
   const [toast, setToast] = useState(null);
   const [unverifiedAlert, setUnverifiedAlert] = useState(null);
+  const [serverVersion, setServerVersion] = useState(WEB_VERSION);
   const [alarmMuted, setAlarmMuted] = useState(() => localStorage.getItem('edgegate_alarm_muted') === '1');
 
   const playUnverifiedAlarm = useCallback(() => {
@@ -124,8 +126,12 @@ export default function App() {
       }
       const meRes = await api.get('/api/auth/me');
       setUser(meRes.data);
-      const svcRes = await api.get('/api/system/service').catch(() => null);
+      const [svcRes, healthRes] = await Promise.all([
+        api.get('/api/system/service').catch(() => null),
+        api.get('/health').catch(() => null),
+      ]);
       if (svcRes?.data) setServiceStatus(svcRes.data);
+      if (healthRes?.data?.version) setServerVersion(healthRes.data.version);
       setBootState('ready');
     } catch {
       setBootState('login');
@@ -290,6 +296,9 @@ export default function App() {
             <div>
               <div className="text-sm font-bold text-white">EdgeGate ANPR</div>
               <div className="text-[11px] text-slate-400">Offline Edge AI Console</div>
+              <div className="text-[10px] font-mono text-emerald-400 mt-0.5">
+                Web v{WEB_VERSION} · Edge v{serverVersion}
+              </div>
             </div>
           </div>
 

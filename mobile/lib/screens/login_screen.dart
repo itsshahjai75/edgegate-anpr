@@ -199,6 +199,12 @@ class _LoginScreenState extends State<LoginScreen> {
                       icon: const Icon(Icons.login),
                       label: Text(_loading ? 'Signing in...' : 'Sign In'),
                     ),
+                    const SizedBox(height: 12),
+                    const Text(
+                      'EdgeGate Mobile v2.1.0 · Subscription Licensed',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 11, color: Colors.white54),
+                    ),
                   ],
                 ),
               ),

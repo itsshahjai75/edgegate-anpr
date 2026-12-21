@@ -67,7 +67,8 @@ class Settings:
     """Runtime settings for the Edge ANPR backend."""
 
     APP_NAME: str = "Autonomous Edge ANPR & Barrier System"
-    APP_VERSION: str = "1.0.0"
+    APP_VERSION: str = "2.1.0"
+    BUILD_DATE: str = "2026-12-20"
     HOST: str = os.getenv("ANPR_HOST", "0.0.0.0")
     PORT: int = int(os.getenv("ANPR_PORT", str(DEFAULT_UNCOMMON_PORT)))
 

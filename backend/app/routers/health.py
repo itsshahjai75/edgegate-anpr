@@ -44,6 +44,7 @@ def _build_health_payload(db: Session) -> dict:
         "status": "ok",
         "app": settings.APP_NAME,
         "version": settings.APP_VERSION,
+        "build_date": settings.BUILD_DATE,
         "port": settings.PORT,
         "service_enabled": svc_enabled,
         "service_disabled_reason": "" if svc_enabled else get_service_disabled_reason(),

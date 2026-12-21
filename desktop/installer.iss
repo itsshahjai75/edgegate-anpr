@@ -2,7 +2,7 @@
 [Setup]
 AppId={{8E4C7A92-5F14-4C93-9B2D-EDGEGATEANPR1}
 AppName=EdgeGate ANPR & Boom Barrier
-AppVersion=1.0.0
+AppVersion=2.1.0
 AppPublisher=EdgeGate Security Systems
 UninstallDisplayName=EdgeGate ANPR & Boom Barrier
 UninstallDisplayIcon={app}\EdgeGateANPR.exe

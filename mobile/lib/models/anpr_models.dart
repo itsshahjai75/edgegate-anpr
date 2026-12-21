@@ -282,7 +282,10 @@ class BarrierStateModel {
 }
 
 class HealthModel {
+  static const String mobileAppVersion = '2.1.0';
   final String status;
+  final String version;
+  final String buildDate;
   final bool walActive;
   final bool ocrReady;
   final double cpuPercent;
@@ -290,6 +293,8 @@ class HealthModel {
 
   HealthModel({
     required this.status,
+    this.version = mobileAppVersion,
+    this.buildDate = '2026-12-20',
     required this.walActive,
     required this.ocrReady,
     required this.cpuPercent,
@@ -298,6 +303,8 @@ class HealthModel {
 
   factory HealthModel.fromJson(Map<String, dynamic> json) => HealthModel(
         status: json['status']?.toString() ?? 'ok',
+        version: json['version']?.toString() ?? mobileAppVersion,
+        buildDate: json['build_date']?.toString() ?? '',
         walActive: json['wal_active'] == true,
         ocrReady: json['ocr_ready'] == true,
         cpuPercent: (json['cpu_percent'] as num?)?.toDouble() ?? 0.0,

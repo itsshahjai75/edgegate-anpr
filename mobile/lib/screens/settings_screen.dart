@@ -105,8 +105,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Edge Server Health', style: TextStyle(fontWeight: FontWeight.bold)),
+                const Text('Edge Server Health & Versions', style: TextStyle(fontWeight: FontWeight.bold)),
                 const SizedBox(height: 8),
+                Text('Mobile App: v${HealthModel.mobileAppVersion} · Edge Server: v${_health?.version ?? "-"}'),
                 Text('CPU: ${_health?.cpuPercent ?? 0}% · RAM: ${_health?.memoryPercent ?? 0}%'),
                 Text('SQLite WAL: ${_health?.walActive == true ? "ACTIVE" : "INACTIVE"} · AI: ${_health?.ocrReady == true ? "READY" : "LOADING"}'),
                 Text('WebSocket Stream: ${widget.wsConnected ? "LIVE CONNECTED" : "RECONNECTING"}'),

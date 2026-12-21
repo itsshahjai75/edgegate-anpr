@@ -19,6 +19,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import api, { buildMediaUrl, downloadAuthenticatedFile } from '../api/client';
+import { BUILD_DATE, WEB_VERSION } from '../version';
 
 export default function SettingsPage({ wsConnected, serviceStatus, onToggleService }) {
   const [health, setHealth] = useState(null);
@@ -691,16 +692,42 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
           {licenseInfo && (
             <div className="space-y-1.5 text-xs">
               <div className="flex justify-between">
+                <span className="text-slate-400">Software Version (Desktop / Web):</span>
+                <span className="font-mono font-semibold text-white">
+                  Edge v{health?.version || WEB_VERSION} · Web v{WEB_VERSION} ({health?.build_date || BUILD_DATE})
+                </span>
+              </div>
+              <div className="flex justify-between">
                 <span className="text-slate-400">Machine ID (Hardware Bound):</span>
                 <span className="font-mono font-bold text-emerald-300">{licenseInfo.machine_id}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">License / AMC Status:</span>
+                <span className="text-slate-400">Subscription / AMC Status:</span>
                 <span className={licenseInfo.valid ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
                   {licenseInfo.status} (Valid until {String(licenseInfo.amc_valid_until || '-').slice(0, 10)})
                 </span>
               </div>
+              <div className="flex justify-between">
+                <span className="text-slate-400">Subscriber / Client:</span>
+                <span className="text-slate-200 font-medium">{licenseInfo.client_name || 'Evaluation'}</span>
+              </div>
               <p className="text-[11px] text-slate-400">{licenseInfo.message}</p>
+              <button
+                type="button"
+                onClick={async () => {
+                  const info = `EdgeGate ANPR | Edge v${health?.version || WEB_VERSION} | Web v${WEB_VERSION} | Build ${health?.build_date || BUILD_DATE} | Machine ID: ${licenseInfo.machine_id} | Subscription: ${licenseInfo.status} (until ${String(licenseInfo.amc_valid_until || '-').slice(0, 10)})`;
+                  try {
+                    await navigator.clipboard.writeText(info);
+                    setStatusMsg('Copied Version & Subscription details for support ticket.');
+                  } catch {
+                    setStatusMsg(info);
+                  }
+                }}
+                className="mt-1 inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-[11px] text-slate-200"
+              >
+                <Copy className="h-3 w-3" />
+                Copy Support Version &amp; Subscription ID
+              </button>
             </div>
           )}
           <div className="flex gap-2">
