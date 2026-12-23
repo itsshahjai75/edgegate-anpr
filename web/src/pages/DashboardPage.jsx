@@ -33,9 +33,9 @@ function connectivityBadge(conn) {
   const val = String(conn || 'GOOD').toUpperCase();
   if (val === 'STRONG') return 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300';
   if (val === 'GOOD') return 'border-sky-500/40 bg-sky-500/15 text-sky-300';
-  if (val === 'POOR') return 'border-amber-500/50 bg-amber-500/20 text-amber-200 animate-pulse';
+  if (val === 'POOR') return 'border-amber-500/50 bg-amber-500/20 text-amber-200';
   if (val === 'PAUSED') return 'border-slate-700 bg-slate-800 text-slate-400';
-  return 'border-rose-500/60 bg-rose-500/20 text-rose-200 animate-pulse';
+  return 'border-rose-500/60 bg-rose-500/20 text-rose-200';
 }
 
 export default function DashboardPage({ liveEvents, barrierStates, cameraStatuses, serviceStatus }) {
@@ -57,6 +57,8 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
   const [busyBarrierId, setBusyBarrierId] = useState(null);
   const [barrierFeedback, setBarrierFeedback] = useState({});
   const [togglingCamId, setTogglingCamId] = useState(null);
+  const [livePreviewCams, setLivePreviewCams] = useState({});
+  const [snapTickMap, setSnapTickMap] = useState({});
   const [checkingAll, setCheckingAll] = useState(false);
   const [loading, setLoading] = useState(true);
   const [selectedPlateHistory, setSelectedPlateHistory] = useState(null);
@@ -377,16 +379,20 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
               (connectivity === 'POOR' ? 'Low frame rate / unstable network link' : '');
 
             const barrier = barrierStates[cam.id] || { status: 'CLOSED', driver: cam.barrier_driver };
-            const streamUrl = buildMediaUrl(
-              `/api/cameras/${cam.id}/stream?overlay=${showOverlay ? 'true' : 'false'}`
-            );
+            const isLiveCard = Boolean(livePreviewCams[cam.id]);
+            const snapTick = snapTickMap[cam.id] || 0;
+            const streamUrl = isLiveCard
+              ? buildMediaUrl(`/api/cameras/${cam.id}/stream?overlay=${showOverlay ? 'true' : 'false'}`)
+              : buildMediaUrl(
+                  `/api/cameras/${cam.id}/snapshot?overlay=${showOverlay ? 'true' : 'false'}&v=${snapTick}`
+                );
 
             return (
               <div
                 key={cam.id}
                 className={`rounded-2xl bg-slate-900/90 overflow-hidden shadow-lg transition ${
                   hasIssue
-                    ? 'border-2 border-rose-500 ring-2 ring-rose-500/40 animate-pulse'
+                    ? 'border-2 border-rose-500 ring-2 ring-rose-500/30'
                     : 'border border-slate-800'
                 }`}
               >
@@ -458,7 +464,45 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                 )}
 
                 <div className="relative bg-slate-950 aspect-video flex items-center justify-center">
-                  <img src={streamUrl} alt={cam.name} className="w-full h-full object-contain" />
+                  <img
+                    src={streamUrl}
+                    alt={cam.name}
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none';
+                    }}
+                    onLoad={(e) => {
+                      e.currentTarget.style.display = 'block';
+                    }}
+                    className="w-full h-full object-contain"
+                  />
+                  <div className="absolute top-2 right-2 flex items-center gap-1.5">
+                    {!isLiveCard && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSnapTickMap((prev) => ({ ...prev, [cam.id]: (prev[cam.id] || 0) + 1 }))
+                        }
+                        className="inline-flex items-center gap-1 rounded bg-slate-950/85 border border-slate-700 hover:border-slate-500 px-2 py-0.5 text-[10px] font-semibold text-slate-200"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        Snap
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLivePreviewCams((prev) => ({ ...prev, [cam.id]: !prev[cam.id] }))
+                      }
+                      className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold ${
+                        isLiveCard
+                          ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-200'
+                          : 'border-sky-500/40 bg-slate-950/85 text-sky-300 hover:bg-sky-500/20'
+                      }`}
+                    >
+                      <Eye className="h-3 w-3" />
+                      {isLiveCard ? 'Stop Live' : 'Watch Live'}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="px-4 py-3 bg-slate-900 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800">
@@ -642,23 +686,23 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
         </div>
 
         <div className="max-h-[65vh] overflow-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="sticky top-0 z-10 bg-slate-950 text-[11px] uppercase text-slate-400 border-b border-slate-800">
+          <table className="w-full table-auto text-left text-[11px] leading-tight">
+            <thead className="sticky top-0 z-10 bg-slate-950 text-[10px] uppercase text-slate-400 border-b border-slate-800">
               <tr>
-                {cols.timestamp && <th className="px-2.5 py-2.5 whitespace-nowrap">Date &amp; Time</th>}
-                {cols.plate_flat && <th className="px-2.5 py-2.5 whitespace-nowrap">Vehicle &amp; Flat</th>}
-                {cols.vehicle_type && <th className="px-2.5 py-2.5 whitespace-nowrap">Type</th>}
-                {cols.owner_name && <th className="px-2.5 py-2.5 whitespace-nowrap">Owner Name</th>}
-                {cols.status_action && <th className="px-2.5 py-2.5 whitespace-nowrap">Status &amp; Action</th>}
-                {cols.camera && <th className="px-2.5 py-2.5 whitespace-nowrap">Camera</th>}
-                {cols.confidence && <th className="px-2.5 py-2.5 whitespace-nowrap">Acc %</th>}
-                {cols.images && <th className="px-2.5 py-2.5 whitespace-nowrap">Images (Main · Marked · Plate)</th>}
+                {cols.timestamp && <th className="px-1.5 py-1.5 whitespace-nowrap w-px">Time</th>}
+                {cols.plate_flat && <th className="px-1.5 py-1.5 whitespace-nowrap">Vehicle &amp; Flat</th>}
+                {cols.vehicle_type && <th className="px-1.5 py-1.5 whitespace-nowrap w-px">Type</th>}
+                {cols.owner_name && <th className="px-1.5 py-1.5 whitespace-nowrap">Owner</th>}
+                {cols.status_action && <th className="px-1.5 py-1.5 whitespace-nowrap">Status &amp; Action</th>}
+                {cols.camera && <th className="px-1.5 py-1.5 whitespace-nowrap">Camera</th>}
+                {cols.confidence && <th className="px-1.5 py-1.5 whitespace-nowrap w-px">Acc</th>}
+                {cols.images && <th className="px-1.5 py-1.5 whitespace-nowrap w-px">Images (Main·Mark·Plate)</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800">
               {pagedScans.length === 0 ? (
                 <tr>
-                  <td colSpan={Math.max(1, Object.values(cols).filter(Boolean).length)} className="p-8 text-center text-sm text-slate-500">
+                  <td colSpan={Math.max(1, Object.values(cols).filter(Boolean).length)} className="p-6 text-center text-xs text-slate-500">
                     No scan events match this filter in the last 24 hours.
                   </td>
                 </tr>
@@ -687,17 +731,16 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                       className={isPendingConfirm ? 'bg-amber-500/10' : 'hover:bg-slate-800/35'}
                     >
                       {cols.timestamp && (
-                        <td className="px-2.5 py-2 whitespace-nowrap text-slate-200">
-                          <div className="font-semibold text-white">
+                        <td className="px-1.5 py-1 whitespace-nowrap text-slate-200">
+                          <div className="font-semibold text-[11px] text-white">
                             {tsValid
                               ? tsObj.toLocaleDateString(undefined, {
-                                  year: 'numeric',
                                   month: 'short',
                                   day: '2-digit',
                                 })
                               : '—'}
                           </div>
-                          <div className="font-mono text-[11px] text-emerald-300">
+                          <div className="font-mono text-[10px] text-emerald-300">
                             {tsValid
                               ? tsObj.toLocaleTimeString(undefined, {
                                   hour: '2-digit',
@@ -707,41 +750,41 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                                 })
                               : '—'}
                           </div>
-                          <span className="inline-flex items-center gap-1 text-[10px] text-sky-400">
-                            <Clock className="h-3 w-3" />
+                          <span className="inline-flex items-center gap-0.5 text-[10px] text-sky-400">
+                            <Clock className="h-2.5 w-2.5" />
                             {scan.response_time_ms ? `${(scan.response_time_ms / 1000).toFixed(2)}s` : '-'}
                           </span>
                         </td>
                       )}
 
                       {cols.plate_flat && (
-                        <td className="px-2.5 py-2 whitespace-nowrap">
-                          <div className="flex flex-col items-start gap-1">
+                        <td className="px-1.5 py-1 whitespace-nowrap">
+                          <div className="flex flex-col items-start gap-0.5">
                             {scan.detected_text ? (
                               <button
                                 type="button"
                                 onClick={() => setSelectedPlateHistory(scan.detected_text)}
                                 title="View plate identity history"
-                                className={`font-mono text-xs font-bold tracking-wider px-2 py-0.5 rounded-md transition hover:scale-105 ${getAccuracyBorderClass(
+                                className={`font-mono text-[11px] font-bold tracking-wide px-1.5 py-0 rounded transition hover:scale-105 ${getAccuracyBorderClass(
                                   scan.confidence
                                 )}`}
                               >
                                 {scan.detected_text}
                               </button>
                             ) : (
-                              <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded-md border border-rose-500 bg-rose-500/15 text-rose-200">
+                              <span className="font-mono text-[10px] font-bold px-1.5 py-0 rounded border border-rose-500 bg-rose-500/15 text-rose-200">
                                 UNREADABLE
                               </span>
                             )}
-                            <div className="flex items-center gap-1.5 text-[11px]">
-                              <span className="font-semibold text-slate-200">
+                            <div className="flex items-center gap-1 text-[10px]">
+                              <span className="font-medium text-slate-300">
                                 {scan.flat_number ? `Flat ${scan.flat_number}` : 'Non-Member'}
                               </span>
                               {!scan.member_name && scan.detected_text && !cols.owner_name && (
                                 <button
                                   type="button"
                                   onClick={() => setMapPlateTarget(scan.detected_text)}
-                                  className="inline-flex items-center gap-0.5 rounded bg-sky-500/20 hover:bg-sky-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300"
+                                  className="inline-flex items-center gap-0.5 rounded bg-sky-500/20 hover:bg-sky-500/30 px-1 py-0 text-[9px] font-semibold text-sky-300"
                                 >
                                   <UserPlus className="h-2.5 w-2.5" />
                                   Map
@@ -753,27 +796,27 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                       )}
 
                       {cols.vehicle_type && (
-                        <td className="px-2.5 py-2 whitespace-nowrap">
-                          <span className="inline-flex items-center rounded-md border border-slate-700 bg-slate-800/80 px-2 py-0.5 text-[11px] font-semibold text-sky-200">
+                        <td className="px-1.5 py-1 whitespace-nowrap">
+                          <span className="inline-flex items-center rounded border border-slate-700 bg-slate-800/80 px-1.5 py-0 text-[10px] font-semibold text-sky-200">
                             {scan.vehicle_type || 'Unknown'}
                           </span>
                         </td>
                       )}
 
                       {cols.owner_name && (
-                        <td className="px-2.5 py-2 whitespace-nowrap">
+                        <td className="px-1.5 py-1 whitespace-nowrap">
                           {scan.member_name ? (
-                            <span className="font-medium text-emerald-300">{scan.member_name}</span>
+                            <span className="font-medium text-[11px] text-emerald-300">{scan.member_name}</span>
                           ) : (
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-slate-400">Non-Member</span>
+                            <div className="flex items-center gap-1">
+                              <span className="text-slate-400 text-[10px]">Non-Member</span>
                               {scan.detected_text && (
                                 <button
                                   type="button"
                                   onClick={() => setMapPlateTarget(scan.detected_text)}
-                                  className="inline-flex items-center gap-1 rounded bg-sky-500/20 hover:bg-sky-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300"
+                                  className="inline-flex items-center gap-0.5 rounded bg-sky-500/20 hover:bg-sky-500/30 px-1 py-0 text-[9px] font-semibold text-sky-300"
                                 >
-                                  <UserPlus className="h-3 w-3" />
+                                  <UserPlus className="h-2.5 w-2.5" />
                                   Map
                                 </button>
                               )}
@@ -783,24 +826,24 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                       )}
 
                       {cols.status_action && (
-                        <td className="px-2.5 py-2 space-y-1">
+                        <td className="px-1.5 py-1 space-y-0.5 whitespace-nowrap">
                           <div className="flex flex-wrap items-center gap-1">
                             <span
                               title={hoverReason || undefined}
-                              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                              className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0 text-[9px] font-bold ${
                                 scan.is_verified
                                   ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                                   : 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
                               }`}
                             >
-                              {scan.is_verified ? <ShieldCheck className="h-3 w-3" /> : <ShieldX className="h-3 w-3" />}
+                              {scan.is_verified ? <ShieldCheck className="h-2.5 w-2.5" /> : <ShieldX className="h-2.5 w-2.5" />}
                               {scan.is_verified ? 'VERIFIED' : 'NOT_VERIFIED'}
                             </span>
                             <StatusBadge value={scan.barrier_action} title={hoverReason} />
                           </div>
                           <div
                             title={hoverReason || undefined}
-                            className="text-[10px] text-slate-400 truncate max-w-[170px]"
+                            className="text-[10px] text-slate-400 truncate max-w-[140px]"
                           >
                             {scan.log_tag || scan.scan_status}
                           </div>
@@ -809,15 +852,15 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                               <button
                                 type="button"
                                 onClick={() => handleGuardDecision(scan.id, 'confirm')}
-                                className="inline-flex items-center gap-1 rounded bg-emerald-500 hover:bg-emerald-400 px-2 py-0.5 text-[10px] font-bold text-slate-950"
+                                className="inline-flex items-center gap-0.5 rounded bg-emerald-500 hover:bg-emerald-400 px-1.5 py-0 text-[9px] font-bold text-slate-950"
                               >
-                                <CheckCircle2 className="h-3 w-3" />
-                                Confirm Open
+                                <CheckCircle2 className="h-2.5 w-2.5" />
+                                Confirm
                               </button>
                               <button
                                 type="button"
                                 onClick={() => handleGuardDecision(scan.id, 'reject')}
-                                className="rounded border border-rose-500/50 bg-rose-500/15 hover:bg-rose-500/25 px-2 py-0.5 text-[10px] font-semibold text-rose-200"
+                                className="rounded border border-rose-500/50 bg-rose-500/15 hover:bg-rose-500/25 px-1.5 py-0 text-[9px] font-semibold text-rose-200"
                               >
                                 Reject
                               </button>
@@ -827,10 +870,12 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                       )}
 
                       {cols.camera && (
-                        <td className="px-2.5 py-2 whitespace-nowrap">
-                          <div className="text-slate-200 font-medium">{scan.camera_name}</div>
+                        <td className="px-1.5 py-1 whitespace-nowrap">
+                          <div className="text-slate-200 font-medium text-[11px] truncate max-w-[125px]" title={scan.camera_name}>
+                            {scan.camera_name}
+                          </div>
                           <span
-                            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold mt-0.5 ${
+                            className={`inline-flex items-center gap-0.5 rounded px-1 py-0 text-[9px] font-bold mt-0.5 ${
                               isExit ? 'bg-amber-500/20 text-amber-300' : 'bg-sky-500/20 text-sky-300'
                             }`}
                           >
@@ -841,9 +886,9 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                       )}
 
                       {cols.confidence && (
-                        <td className="px-2.5 py-2 whitespace-nowrap">
+                        <td className="px-1.5 py-1 whitespace-nowrap">
                           <span
-                            className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-bold ${
+                            className={`inline-flex items-center rounded-full px-1.5 py-0 text-[10px] font-bold ${
                               pct > 80
                                 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                                 : pct >= 50
@@ -857,8 +902,8 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                       )}
 
                       {cols.images && (
-                        <td className="px-2.5 py-2 whitespace-nowrap">
-                          <div className="flex items-center gap-1.5 shrink-0">
+                        <td className="px-1.5 py-1 whitespace-nowrap">
+                          <div className="flex items-center gap-1 shrink-0">
                             {rawUrls.slice(0, 3).map((u, idx) => (
                               <button
                                 key={idx}
@@ -870,9 +915,9 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                                 <img
                                   src={buildMediaUrl(u)}
                                   alt={thumbLabels[idx] || `Img ${idx + 1}`}
-                                  className="h-11 w-16 min-w-[64px] object-contain bg-slate-950"
+                                  className="h-9 w-14 min-w-[56px] object-contain bg-slate-950"
                                 />
-                                <span className="absolute bottom-0 inset-x-0 bg-slate-950/85 text-[8px] font-semibold text-slate-200 text-center leading-tight py-0.5">
+                                <span className="absolute bottom-0 inset-x-0 bg-slate-950/85 text-[8px] font-semibold text-slate-200 text-center leading-tight">
                                   {thumbLabels[idx]}
                                 </span>
                               </button>

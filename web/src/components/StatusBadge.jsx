@@ -34,7 +34,7 @@ export default function StatusBadge({ value, title = '', className = '' }) {
   return (
     <span
       title={title || undefined}
-      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold tracking-wide ${
+      className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0 text-[10px] font-semibold leading-tight tracking-wide ${
         title ? 'cursor-help' : ''
       } ${style} ${className}`}
     >

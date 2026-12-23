@@ -282,7 +282,7 @@ class BarrierStateModel {
 }
 
 class HealthModel {
-  static const String mobileAppVersion = '2.1.3';
+  static const String mobileAppVersion = '2.1.4';
   final String status;
   final String version;
   final String buildDate;

@@ -5,10 +5,12 @@ import {
   DoorClosed,
   DoorOpen,
   Edit2,
+  Eye,
   PauseCircle,
   PlayCircle,
   Plus,
   RefreshCw,
+  ShieldOff,
   Trash2,
   Wifi,
   X,
@@ -16,9 +18,11 @@ import {
 import api, { buildMediaUrl } from '../api/client';
 import StatusBadge from '../components/StatusBadge';
 
+const CAM_CREDS_STORAGE_KEY = 'edgegate_saved_camera_creds_v1';
+
 const EMPTY_CAM = {
   name: '',
-  source_url: 'rtsp://admin:password@192.168.1.200:554/Streaming/Channels/101',
+  source_url: 'rtsp://admin:password@192.168.1.200:554/cam/realmonitor?channel=1&subtype=1',
   gate_name: 'Main Gate',
   camera_type: 'ENTRY',
   speed_profile: 'HIGH_SPEED_25KMH',
@@ -26,9 +30,110 @@ const EMPTY_CAM = {
   plate_confidence_threshold: 0.5,
   logo_confidence_threshold: 0.72,
   cooldown_seconds: 5,
-  barrier_driver: 'MOCK',
+  barrier_driver: 'NONE',
   barrier_config: {},
 };
+
+function safeDecode(val) {
+  try {
+    return decodeURIComponent(String(val || ''));
+  } catch {
+    return String(val || '');
+  }
+}
+
+function buildRtspUrl({ brand = 'cpplus_sub', ip = '192.168.1.200', port = '554', user = 'admin', pass = '', channel = 1 }) {
+  const cleanIp = String(ip || '192.168.1.200').trim();
+  const cleanUser = safeDecode(String(user || '').trim());
+  const cleanPass = safeDecode(String(pass || ''));
+  const ch = Math.max(1, Number(channel) || 1);
+  let path = `cam/realmonitor?channel=${ch}&subtype=1`;
+  if (brand === 'cpplus_main') path = `cam/realmonitor?channel=${ch}&subtype=0`;
+  else if (brand === 'hik_sub') path = `Streaming/Channels/${ch}02`;
+  else if (brand === 'hik_main') path = `Streaming/Channels/${ch}01`;
+  const auth = cleanUser
+    ? `${encodeURIComponent(cleanUser)}${cleanPass ? `:${encodeURIComponent(cleanPass)}` : ''}@`
+    : '';
+  return `rtsp://${auth}${cleanIp}:${port || '554'}/${path}`;
+}
+
+function parseRtspSourceUrl(rawUrl) {
+  const raw = String(rawUrl || '').trim();
+  if (!raw.toLowerCase().startsWith('rtsp://')) {
+    return null;
+  }
+  const body = raw.slice(7);
+  const slashIdx = body.indexOf('/');
+  const authority = slashIdx === -1 ? body : body.slice(0, slashIdx);
+  const path = slashIdx === -1 ? '' : body.slice(slashIdx + 1);
+  const lastAt = authority.lastIndexOf('@');
+  let hostPart = authority;
+  let user = 'admin';
+  let pass = '';
+  if (lastAt !== -1) {
+    const userInfo = authority.slice(0, lastAt);
+    hostPart = authority.slice(lastAt + 1);
+    const colonIdx = userInfo.indexOf(':');
+    if (colonIdx !== -1) {
+      user = safeDecode(userInfo.slice(0, colonIdx));
+      pass = safeDecode(userInfo.slice(colonIdx + 1));
+    } else {
+      user = safeDecode(userInfo);
+    }
+  }
+  const hostParts = hostPart.split(':');
+  const ip = hostParts[0] || '192.168.1.200';
+  const port = hostParts[1] || '554';
+
+  let brand = 'cpplus_sub';
+  let channel = 1;
+  const dahuaMatch = path.match(/channel=(\d+)(?:&subtype=(\d+))?/i);
+  const hikMatch = path.match(/Streaming\/Channels\/(\d+)(\d{2})/i);
+  if (dahuaMatch) {
+    channel = Number(dahuaMatch[1]) || 1;
+    brand = dahuaMatch[2] === '0' ? 'cpplus_main' : 'cpplus_sub';
+  } else if (hikMatch) {
+    channel = Number(hikMatch[1]) || 1;
+    brand = hikMatch[2] === '01' ? 'hik_main' : 'hik_sub';
+  }
+
+  return { ip, port, user, pass, path, brand, channel };
+}
+
+function loadSavedCameraCreds(camerasList = []) {
+  try {
+    const raw = localStorage.getItem(CAM_CREDS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.ip) return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  for (const cam of camerasList || []) {
+    const parsed = parseRtspSourceUrl(cam.source_url);
+    if (parsed && parsed.ip) return parsed;
+  }
+  return { ip: '192.168.1.200', port: '554', user: 'admin', pass: '', brand: 'cpplus_sub', channel: 1 };
+}
+
+function saveCameraCreds(creds) {
+  try {
+    if (!creds?.ip) return;
+    localStorage.setItem(
+      CAM_CREDS_STORAGE_KEY,
+      JSON.stringify({
+        ip: creds.ip,
+        port: creds.port || '554',
+        user: creds.user || 'admin',
+        pass: creds.pass || '',
+        brand: creds.brand || 'cpplus_sub',
+      })
+    );
+  } catch {
+    // ignore
+  }
+}
 
 function parseTargets(raw) {
   return String(raw || '')
@@ -66,6 +171,9 @@ export default function CamerasPage({ serviceStatus }) {
   const [discovering, setDiscovering] = useState(false);
   const [checkingAll, setCheckingAll] = useState(false);
   const [togglingId, setTogglingId] = useState(null);
+  const [liveCardIds, setLiveCardIds] = useState({});
+  const [snapTickMap, setSnapTickMap] = useState({});
+  const [disablingBarriers, setDisablingBarriers] = useState(false);
   const [roiCam, setRoiCam] = useState(null);
   const [plateRoi, setPlateRoi] = useState({ x: 0.1, y: 0.5, w: 0.8, h: 0.4 });
   const [windRoi, setWindRoi] = useState({ x: 0.2, y: 0.1, w: 0.6, h: 0.35 });
@@ -105,40 +213,109 @@ export default function CamerasPage({ serviceStatus }) {
         const d = res.data;
         if (d.recommended_usb_port) setUsbPortsText(d.recommended_usb_port);
         if (d.recommended_http_relay_url) setHttpRelayUrls(d.recommended_http_relay_url);
-        setForm((prev) => ({
-          ...prev,
-          source_url:
-            d.lan_cameras?.[0]?.suggested_rtsp_url ||
-            d.webcams?.[0]?.source_url ||
-            prev.source_url,
-          barrier_driver: d.recommended_barrier_driver || prev.barrier_driver,
-        }));
+        const lanIp = d.lan_cameras?.[0]?.ip;
+        if (lanIp && (!nvrIp || nvrIp === '192.168.1.200')) {
+          setNvrIp(lanIp);
+          setForm((prev) => ({
+            ...prev,
+            source_url: buildRtspUrl({
+              brand: nvrBrand,
+              ip: lanIp,
+              user: nvrUser,
+              pass: nvrPass,
+              channel: nvrChannel,
+            }),
+          }));
+        } else if (!lanIp && d.webcams?.[0]?.source_url && nvrIp === '192.168.1.200' && !nvrPass) {
+          setForm((prev) => ({
+            ...prev,
+            source_url: d.webcams[0].source_url,
+          }));
+        }
       }
     } finally {
       setDiscovering(false);
     }
   };
 
+  const updateNvrField = (patch) => {
+    const nextBrand = patch.brand !== undefined ? patch.brand : nvrBrand;
+    const nextIp = patch.ip !== undefined ? patch.ip : nvrIp;
+    const nextChannel = patch.channel !== undefined ? patch.channel : nvrChannel;
+    const nextUser = patch.user !== undefined ? patch.user : nvrUser;
+    const nextPass = patch.pass !== undefined ? patch.pass : nvrPass;
+
+    if (patch.brand !== undefined) setNvrBrand(nextBrand);
+    if (patch.ip !== undefined) setNvrIp(nextIp);
+    if (patch.channel !== undefined) setNvrChannel(nextChannel);
+    if (patch.user !== undefined) setNvrUser(nextUser);
+    if (patch.pass !== undefined) setNvrPass(nextPass);
+
+    setForm((prev) => ({
+      ...prev,
+      source_url: buildRtspUrl({
+        brand: nextBrand,
+        ip: nextIp,
+        user: nextUser,
+        pass: nextPass,
+        channel: nextChannel,
+      }),
+    }));
+  };
+
   const openCreate = () => {
+    const saved = loadSavedCameraCreds(cameras);
+    const usedChannels = cameras
+      .map((c) => parseRtspSourceUrl(c.source_url)?.channel)
+      .filter((n) => typeof n === 'number' && n > 0);
+    const nextCh = usedChannels.length ? Math.max(...usedChannels) + 1 : 1;
+    const nextBrand = saved.brand || 'cpplus_sub';
+    const nextIp = saved.ip || '192.168.1.200';
+    const nextUser = saved.user || 'admin';
+    const nextPass = saved.pass || '';
+    const autoUrl = buildRtspUrl({
+      brand: nextBrand,
+      ip: nextIp,
+      port: saved.port || '554',
+      user: nextUser,
+      pass: nextPass,
+      channel: nextCh,
+    });
+
     setEditingId(null);
-    setForm(EMPTY_CAM);
+    setNvrBrand(nextBrand);
+    setNvrIp(nextIp);
+    setNvrChannel(nextCh);
+    setNvrUser(nextUser);
+    setNvrPass(nextPass);
+    setForm({
+      ...EMPTY_CAM,
+      name: cameras.length ? `Gate Camera ${cameras.length + 1}` : 'Main Gate Camera',
+      source_url: autoUrl,
+      barrier_driver: 'NONE',
+    });
     setHttpRelayUrls('http://192.168.1.241:1880/relay/edgegate?turn=on');
     setHttpCloseUrls('');
-    setHttpUsername('');
-    setHttpPassword('');
+    setHttpUsername(nextUser);
+    setHttpPassword(nextPass);
     setUsbPortsText('COM17');
     setRelayPolicy('ANY');
     setReverseSensorUrl('');
     setModalProbe(null);
     setModalBarrierTest(null);
-    setModalPreviewLive(true);
+    setModalPreviewLive(false);
     setError('');
     setModalOpen(true);
-    runAutoDiscover(true);
+    // Only probe LAN/USB hardware passively without overwriting saved user creds
+    if (!saved.pass && cameras.length === 0) {
+      runAutoDiscover(true);
+    }
   };
 
   const openEdit = (cam) => {
     const cfg = cam.barrier_config || {};
+    const parsedRtsp = parseRtspSourceUrl(cam.source_url);
+    const saved = loadSavedCameraCreds(cameras);
     const existingHttp =
       Array.isArray(cfg.http_open_urls) && cfg.http_open_urls.length
         ? cfg.http_open_urls.join('\n')
@@ -153,6 +330,19 @@ export default function CamerasPage({ serviceStatus }) {
         : cfg.serial_port || 'COM17';
 
     setEditingId(cam.id);
+    if (parsedRtsp) {
+      setNvrBrand(parsedRtsp.brand);
+      setNvrIp(parsedRtsp.ip);
+      setNvrChannel(parsedRtsp.channel);
+      setNvrUser(parsedRtsp.user || saved.user || 'admin');
+      setNvrPass(parsedRtsp.pass || saved.pass || '');
+    } else {
+      setNvrBrand(saved.brand || 'cpplus_sub');
+      setNvrIp(saved.ip || '192.168.1.200');
+      setNvrChannel(1);
+      setNvrUser(saved.user || 'admin');
+      setNvrPass(saved.pass || '');
+    }
     setForm({
       name: cam.name,
       source_url: cam.source_url,
@@ -163,19 +353,19 @@ export default function CamerasPage({ serviceStatus }) {
       plate_confidence_threshold: cam.plate_confidence_threshold,
       logo_confidence_threshold: cam.logo_confidence_threshold,
       cooldown_seconds: cam.cooldown_seconds,
-      barrier_driver: cam.barrier_driver,
+      barrier_driver: cam.barrier_driver || 'NONE',
       barrier_config: cfg,
     });
     setHttpRelayUrls(existingHttp);
     setHttpCloseUrls(existingClose === existingHttp ? '' : existingClose);
-    setHttpUsername(cfg.http_username || '');
-    setHttpPassword(cfg.http_password || '');
+    setHttpUsername(cfg.http_username || parsedRtsp?.user || '');
+    setHttpPassword(cfg.http_password || parsedRtsp?.pass || '');
     setUsbPortsText(existingUsb);
     setRelayPolicy(cfg.relay_policy || cfg.dual_policy || 'ANY');
     setReverseSensorUrl(cfg.reverse_sensor_url || '');
     setModalProbe(null);
     setModalBarrierTest(null);
-    setModalPreviewLive(true);
+    setModalPreviewLive(false);
     setError('');
     setModalOpen(true);
   };
@@ -319,6 +509,12 @@ export default function CamerasPage({ serviceStatus }) {
       barrier_config: barrierConfig,
     };
     try {
+      const parsed = parseRtspSourceUrl(payload.source_url);
+      if (parsed && parsed.ip) {
+        saveCameraCreds(parsed);
+      } else if (nvrIp) {
+        saveCameraCreds({ ip: nvrIp, user: nvrUser, pass: nvrPass, brand: nvrBrand });
+      }
       if (editingId) {
         await api.put(`/api/cameras/${editingId}`, payload);
       } else {
@@ -328,6 +524,21 @@ export default function CamerasPage({ serviceStatus }) {
       await loadCameras();
     } catch (err) {
       setError(err.response?.data?.detail || 'Failed to save camera.');
+    }
+  };
+
+  const handleDisableAllBarriers = async () => {
+    setDisablingBarriers(true);
+    try {
+      await Promise.all(
+        cameras
+          .filter((c) => c.barrier_driver && c.barrier_driver !== 'NONE')
+          .map((c) => api.put(`/api/cameras/${c.id}`, { barrier_driver: 'NONE' }))
+      );
+      await api.put('/api/settings', { barrier_mode: 'NONE', simulation_mode: false }).catch(() => {});
+      await loadCameras();
+    } finally {
+      setDisablingBarriers(false);
     }
   };
 
@@ -421,6 +632,18 @@ export default function CamerasPage({ serviceStatus }) {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {cameras.some((c) => c.barrier_driver && c.barrier_driver !== 'NONE') && (
+            <button
+              type="button"
+              disabled={disablingBarriers}
+              onClick={handleDisableAllBarriers}
+              title="Set all cameras to Monitor Only so EdgeGate never triggers vendor boom barriers"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 px-3 py-2 text-xs font-semibold text-amber-200"
+            >
+              <ShieldOff className="h-3.5 w-3.5" />
+              {disablingBarriers ? 'Disabling...' : 'Disable Barriers (Monitor Only)'}
+            </button>
+          )}
           <button
             type="button"
             disabled={checkingAll}
@@ -451,7 +674,11 @@ export default function CamerasPage({ serviceStatus }) {
             : !cam.is_active
             ? 'PAUSED'
             : live.status || 'ONLINE';
-          const streamUrl = buildMediaUrl(`/api/cameras/${cam.id}/stream?overlay=true`);
+          const isLiveCard = Boolean(liveCardIds[cam.id]);
+          const snapTick = snapTickMap[cam.id] || 0;
+          const previewUrl = isLiveCard
+            ? buildMediaUrl(`/api/cameras/${cam.id}/stream?overlay=true`)
+            : buildMediaUrl(`/api/cameras/${cam.id}/snapshot?overlay=true&v=${snapTick}`);
 
           return (
             <div
@@ -465,7 +692,8 @@ export default function CamerasPage({ serviceStatus }) {
                     {cam.name}
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Gate: {cam.gate_name} · Driver: {cam.barrier_driver} · Cooldown: {cam.cooldown_seconds}s
+                    Gate: {cam.gate_name} · Barrier:{' '}
+                    {cam.barrier_driver === 'NONE' ? 'Disabled (Monitor Only)' : cam.barrier_driver} · Cooldown: {cam.cooldown_seconds}s
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -473,16 +701,51 @@ export default function CamerasPage({ serviceStatus }) {
                 </div>
               </div>
 
-              {/* Live Vision Preview on Portal */}
-              <div className="relative aspect-video rounded-xl overflow-hidden bg-slate-950 border border-slate-800">
+              {/* Flicker-Free Preview: Snapshot by default (Low RAM) with 1-Click Live Video toggle */}
+              <div className="relative aspect-video rounded-xl overflow-hidden bg-slate-950 border border-slate-800 flex items-center justify-center">
                 <img
-                  src={streamUrl}
-                  alt={`${cam.name} live vision`}
+                  src={previewUrl}
+                  alt={`${cam.name} preview`}
+                  onError={(e) => {
+                    e.currentTarget.style.display = 'none';
+                  }}
+                  onLoad={(e) => {
+                    e.currentTarget.style.display = 'block';
+                  }}
                   className="w-full h-full object-contain"
                 />
-                <span className="absolute top-2 left-2 rounded bg-slate-950/80 border border-slate-700 px-2 py-0.5 text-[10px] font-mono text-slate-300">
-                  {live.resolution || 'Live Proxy'} {live.fps ? `· ${live.fps} FPS` : ''}
+                <span className="absolute top-2 left-2 rounded bg-slate-950/85 border border-slate-700 px-2 py-0.5 text-[10px] font-mono text-slate-300">
+                  {isLiveCard ? 'LIVE STREAM' : 'SNAPSHOT (LOW RAM)'} {live.resolution ? `· ${live.resolution}` : ''} {live.fps ? `· ${live.fps} FPS` : ''}
                 </span>
+                <div className="absolute top-2 right-2 flex items-center gap-1.5">
+                  {!isLiveCard && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSnapTickMap((prev) => ({ ...prev, [cam.id]: (prev[cam.id] || 0) + 1 }))
+                      }
+                      className="inline-flex items-center gap-1 rounded bg-slate-950/85 border border-slate-700 hover:border-slate-500 px-2 py-1 text-[10px] font-semibold text-slate-200"
+                      title="Refresh latest frame without opening heavy video stream"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Snap
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setLiveCardIds((prev) => ({ ...prev, [cam.id]: !prev[cam.id] }))
+                    }
+                    className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[10px] font-semibold ${
+                      isLiveCard
+                        ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-200'
+                        : 'border-sky-500/40 bg-slate-950/85 text-sky-300 hover:bg-sky-500/20'
+                    }`}
+                  >
+                    <Eye className="h-3 w-3" />
+                    {isLiveCard ? 'Stop Live' : 'Watch Live'}
+                  </button>
+                </div>
               </div>
 
               <div className="rounded-lg bg-slate-950 px-3 py-2 text-xs font-mono text-slate-300 truncate border border-slate-800">
@@ -675,7 +938,7 @@ export default function CamerasPage({ serviceStatus }) {
               <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-emerald-300">
-                    Live Camera Preview (Verify Stream Before Saving)
+                    Camera Stream Preview (Starts only when clicked — Zero RAM Waste)
                   </span>
                   <div className="flex gap-2">
                     <button
@@ -694,7 +957,7 @@ export default function CamerasPage({ serviceStatus }) {
                             source_url: form.source_url,
                           });
                           setModalProbe(res.data);
-                          setModalPreviewLive(true);
+                          if (res.data?.reachable) setModalPreviewLive(true);
                         } catch {
                           setModalProbe({ reachable: false, error: 'Failed to test URL' });
                         }
@@ -702,6 +965,13 @@ export default function CamerasPage({ serviceStatus }) {
                       className="rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[11px] text-emerald-200"
                     >
                       Check Active Status
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setModalPreviewLive((v) => !v)}
+                      className="rounded border border-slate-600 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
+                    >
+                      {modalPreviewLive ? 'Hide Video' : 'Show Live Video'}
                     </button>
                   </div>
                 </div>
@@ -759,25 +1029,30 @@ export default function CamerasPage({ serviceStatus }) {
               </div>
 
               <div className="rounded-xl border border-sky-500/30 bg-sky-950/20 p-3 space-y-2">
-                <div className="text-xs font-semibold text-sky-200">
-                  Quick NVR / CP Plus Stream Builder (Use NVR IP + Channel — Sub-Stream Saves ~4x RAM/CPU)
+                <div className="flex flex-wrap items-center justify-between gap-1">
+                  <span className="text-xs font-semibold text-sky-200">
+                    Auto-Saved Camera / NVR Credentials (Auto-builds RTSP URL syntax live)
+                  </span>
+                  <span className="text-[10px] text-emerald-300">
+                    Special chars like @ auto-encoded cleanly for RTSP
+                  </span>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   <select
                     value={nvrBrand}
-                    onChange={(e) => setNvrBrand(e.target.value)}
+                    onChange={(e) => updateNvrField({ brand: e.target.value })}
                     className="col-span-2 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-white"
                   >
-                    <option value="cpplus_sub">CP Plus / Dahua NVR (Sub-Stream · Low RAM)</option>
-                    <option value="cpplus_main">CP Plus / Dahua NVR (Main Stream · HD)</option>
+                    <option value="cpplus_sub">CP Plus / Dahua (Sub-Stream · Low RAM)</option>
+                    <option value="cpplus_main">CP Plus / Dahua (Main Stream · HD)</option>
                     <option value="hik_sub">Hikvision NVR (Sub-Stream · Low RAM)</option>
                     <option value="hik_main">Hikvision NVR (Main Stream · HD)</option>
                   </select>
                   <input
                     type="text"
                     value={nvrIp}
-                    onChange={(e) => setNvrIp(e.target.value)}
-                    placeholder="NVR IP (192.168.1.200)"
+                    onChange={(e) => updateNvrField({ ip: e.target.value })}
+                    placeholder="Camera / NVR IP (192.168.1.220)"
                     className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs font-mono text-white"
                   />
                   <input
@@ -785,42 +1060,25 @@ export default function CamerasPage({ serviceStatus }) {
                     min={1}
                     max={64}
                     value={nvrChannel}
-                    onChange={(e) => setNvrChannel(Number(e.target.value) || 1)}
+                    onChange={(e) => updateNvrField({ channel: Number(e.target.value) || 1 })}
                     placeholder="Ch #"
-                    title="NVR Channel Number"
+                    title="Camera / NVR Channel Number"
                     className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-white"
                   />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const ch = Math.max(1, Number(nvrChannel) || 1);
-                      const u = encodeURIComponent(nvrUser || 'admin');
-                      const p = nvrPass ? `:${encodeURIComponent(nvrPass)}` : '';
-                      const auth = `${u}${p}@`;
-                      let path = `cam/realmonitor?channel=${ch}&subtype=1`;
-                      if (nvrBrand === 'cpplus_main') path = `cam/realmonitor?channel=${ch}&subtype=0`;
-                      else if (nvrBrand === 'hik_sub') path = `Streaming/Channels/${ch}02`;
-                      else if (nvrBrand === 'hik_main') path = `Streaming/Channels/${ch}01`;
-                      setForm({ ...form, source_url: `rtsp://${auth}${nvrIp.trim()}:554/${path}` });
-                    }}
-                    className="rounded-lg bg-sky-500 hover:bg-sky-400 px-2.5 py-1.5 text-xs font-bold text-slate-950"
-                  >
-                    Apply NVR URL
-                  </button>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <input
                     type="text"
                     value={nvrUser}
-                    onChange={(e) => setNvrUser(e.target.value)}
-                    placeholder="NVR Username (admin)"
+                    onChange={(e) => updateNvrField({ user: e.target.value })}
+                    placeholder="Camera / NVR Username (admin)"
                     className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white"
                   />
                   <input
                     type="password"
                     value={nvrPass}
-                    onChange={(e) => setNvrPass(e.target.value)}
-                    placeholder="NVR Password"
+                    onChange={(e) => updateNvrField({ pass: e.target.value })}
+                    placeholder="Camera / NVR Password (auto-remembered)"
                     className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white"
                   />
                 </div>
@@ -828,13 +1086,24 @@ export default function CamerasPage({ serviceStatus }) {
 
               <div>
                 <label className="block text-xs text-slate-300 mb-1">
-                  Source URL (rtsp://, webcam://0, or file://...)
+                  Auto-Generated Source URL (Editable for custom RTSP / webcam://0 / file://...)
                 </label>
                 <input
                   type="text"
                   required
                   value={form.source_url}
-                  onChange={(e) => setForm({ ...form, source_url: e.target.value })}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setForm({ ...form, source_url: val });
+                    const p = parseRtspSourceUrl(val);
+                    if (p) {
+                      setNvrIp(p.ip);
+                      setNvrUser(p.user);
+                      setNvrPass(p.pass);
+                      setNvrChannel(p.channel);
+                      setNvrBrand(p.brand);
+                    }
+                  }}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
                 />
               </div>
@@ -892,22 +1161,25 @@ export default function CamerasPage({ serviceStatus }) {
                   />
                 </div>
               </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs text-slate-300 mb-1">Barrier Driver (Optional)</label>
-                  <select
-                    value={form.barrier_driver}
-                    onChange={(e) => setForm({ ...form, barrier_driver: e.target.value })}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                  >
-                    <option value="NONE">NONE (Monitor Only — No Boom Barrier)</option>
-                    <option value="MOCK">MOCK (Simulation)</option>
-                    <option value="USB_AND_HTTP">USB_AND_HTTP (2+ USB &amp; 2+ HTTP)</option>
-                    <option value="HTTP_RELAY">HTTP_RELAY (1 or 2+ HTTP URLs)</option>
-                    <option value="USB_RELAY">USB_RELAY (1 or 2+ USB COMs)</option>
-                  </select>
-                </div>
-                <div className="flex items-end pb-2">
+              <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-white cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={form.barrier_driver !== 'NONE'}
+                      onChange={(e) => {
+                        const enabled = e.target.checked;
+                        if (!enabled) {
+                          setForm({ ...form, barrier_driver: 'NONE' });
+                        } else {
+                          if (!httpUsername && nvrUser) setHttpUsername(nvrUser);
+                          if (!httpPassword && nvrPass) setHttpPassword(nvrPass);
+                          setForm({ ...form, barrier_driver: 'HTTP_RELAY' });
+                        }
+                      }}
+                    />
+                    Enable Boom Barrier Trigger (Optional — Leave unchecked for Monitor-Only / Zero Clash)
+                  </label>
                   <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
@@ -917,6 +1189,27 @@ export default function CamerasPage({ serviceStatus }) {
                     Camera Active (Auto AI Scan)
                   </label>
                 </div>
+
+                {form.barrier_driver === 'NONE' ? (
+                  <p className="text-[11px] text-emerald-300">
+                    Monitor Only Active: Camera reads plates and logs vehicles passively without sending barrier commands or clashing with existing NVR/vendor software.
+                  </p>
+                ) : (
+                  <div>
+                    <label className="block text-xs text-slate-300 mb-1">Barrier Driver</label>
+                    <select
+                      value={form.barrier_driver}
+                      onChange={(e) => setForm({ ...form, barrier_driver: e.target.value })}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                    >
+                      <option value="HTTP_RELAY">HTTP_RELAY (Camera AlarmOut / LAN Relay)</option>
+                      <option value="USB_RELAY">USB_RELAY (1 or 2+ USB COMs)</option>
+                      <option value="USB_AND_HTTP">USB_AND_HTTP (2+ USB &amp; 2+ HTTP)</option>
+                      <option value="MOCK">MOCK (Simulation)</option>
+                      <option value="NONE">NONE (Monitor Only)</option>
+                    </select>
+                  </div>
+                )}
               </div>
 
               {form.barrier_driver !== 'MOCK' && form.barrier_driver !== 'NONE' && (

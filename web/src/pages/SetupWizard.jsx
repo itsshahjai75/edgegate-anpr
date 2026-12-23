@@ -12,7 +12,27 @@ import {
 } from 'lucide-react';
 import api, { buildMediaUrl, getSavedServerUrl, setAuthSession, setSavedServerUrl } from '../api/client';
 
+const CAM_CREDS_STORAGE_KEY = 'edgegate_saved_camera_creds_v1';
+
+function safeDecode(v) {
+  try {
+    return decodeURIComponent(String(v || ''));
+  } catch {
+    return String(v || '');
+  }
+}
+
+function loadSavedWizardCreds() {
+  try {
+    const raw = localStorage.getItem(CAM_CREDS_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function SetupWizard({ onCompleted }) {
+  const savedCreds = loadSavedWizardCreds();
   const [step, setStep] = useState(1);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -25,21 +45,21 @@ export default function SetupWizard({ onCompleted }) {
 
   // Step 2: First Gate Camera
   const [camName, setCamName] = useState('Main Entry Gate');
-  const [gateName, setGateName] = useState('North Boom Barrier');
+  const [gateName, setGateName] = useState('Main Gate');
   const [cameraType, setCameraType] = useState('ENTRY');
   const [sourcePreset, setSourcePreset] = useState('rtsp');
-  const [rtspIp, setRtspIp] = useState('192.168.1.200');
-  const [rtspUser, setRtspUser] = useState('admin');
-  const [rtspPass, setRtspPass] = useState('');
-  const [rtspPath, setRtspPath] = useState('Streaming/Channels/101');
+  const [rtspIp, setRtspIp] = useState(savedCreds?.ip || '192.168.1.200');
+  const [rtspUser, setRtspUser] = useState(savedCreds?.user || 'admin');
+  const [rtspPass, setRtspPass] = useState(savedCreds?.pass || '');
+  const [rtspPath, setRtspPath] = useState('cam/realmonitor?channel=1&subtype=1');
   const [customUrl, setCustomUrl] = useState('webcam://0');
   const [createdCamId, setCreatedCamId] = useState(null);
   const [probeResult, setProbeResult] = useState(null);
   const [showLivePreview, setShowLivePreview] = useState(false);
   const [discovery, setDiscovery] = useState(null);
 
-  // Step 3: Barrier Driver, Dynamic Gate Thresholds & Cooldown
-  const [barrierMode, setBarrierMode] = useState('MOCK');
+  // Step 3: Barrier Driver (Optional — disabled NONE by default for safe trial / no vendor clash)
+  const [barrierMode, setBarrierMode] = useState('NONE');
   const [cooldownSeconds, setCooldownSeconds] = useState(5);
   const [autoOpenPct, setAutoOpenPct] = useState(50);
   const [guardConfirmMinPct, setGuardConfirmMinPct] = useState(0);
@@ -48,7 +68,13 @@ export default function SetupWizard({ onCompleted }) {
 
   const computedSourceUrl =
     sourcePreset === 'rtsp'
-      ? `rtsp://${rtspUser ? `${encodeURIComponent(rtspUser)}${rtspPass ? `:${encodeURIComponent(rtspPass)}` : ''}@` : ''}${rtspIp}:554/${rtspPath.replace(/^\/+/, '')}`
+      ? `rtsp://${
+          rtspUser
+            ? `${encodeURIComponent(safeDecode(rtspUser))}${
+                rtspPass ? `:${encodeURIComponent(safeDecode(rtspPass))}` : ''
+              }@`
+            : ''
+        }${rtspIp}:554/${rtspPath.replace(/^\/+/, '')}`
       : customUrl;
 
   useEffect(() => {
@@ -58,18 +84,17 @@ export default function SetupWizard({ onCompleted }) {
       .then((res) => {
         const d = res.data;
         setDiscovery(d);
-        if (d.lan_cameras?.[0]?.ip) {
-          setRtspIp(d.lan_cameras[0].ip);
-          setSourcePreset('rtsp');
-        } else if (d.webcams?.[0]?.source_url) {
-          setCustomUrl(d.webcams[0].source_url);
-          setSourcePreset('webcam');
+        if (!savedCreds?.ip) {
+          if (d.lan_cameras?.[0]?.ip) {
+            setRtspIp(d.lan_cameras[0].ip);
+            setSourcePreset('rtsp');
+          } else if (d.webcams?.[0]?.source_url) {
+            setCustomUrl(d.webcams[0].source_url);
+            setSourcePreset('webcam');
+          }
         }
         if (d.recommended_usb_port) setUsbPort(d.recommended_usb_port);
         if (d.recommended_http_relay_url) setHttpRelayUrl(d.recommended_http_relay_url);
-        if (d.recommended_barrier_driver && d.recommended_barrier_driver !== 'MOCK') {
-          setBarrierMode(d.recommended_barrier_driver);
-        }
       })
       .catch(() => {});
   }, [step]);
@@ -112,6 +137,22 @@ export default function SetupWizard({ onCompleted }) {
         barrier_driver: barrierMode,
         cooldown_seconds: Number(cooldownSeconds) || 5,
       };
+      if (sourcePreset === 'rtsp' && rtspIp) {
+        try {
+          localStorage.setItem(
+            CAM_CREDS_STORAGE_KEY,
+            JSON.stringify({
+              ip: rtspIp.trim(),
+              port: '554',
+              user: safeDecode(rtspUser) || 'admin',
+              pass: safeDecode(rtspPass) || '',
+              brand: rtspPath.includes('Streaming/Channels') ? 'hik_sub' : 'cpplus_sub',
+            })
+          );
+        } catch {
+          // ignore storage error
+        }
+      }
       if (!camId) {
         const res = await api.post('/api/cameras', payload);
         camId = res.data.id;

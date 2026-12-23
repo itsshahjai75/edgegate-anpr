@@ -502,10 +502,10 @@ export default function AnalysisPage() {
       {/* Results Table with compact customizable columns, bounded dual scroll & uncropped thumbnails */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/90 overflow-hidden">
         <div className="max-h-[65vh] overflow-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="sticky top-0 z-10 bg-slate-950 text-[11px] uppercase text-slate-400 border-b border-slate-800">
+          <table className="w-full table-auto text-left text-[11px] leading-tight">
+            <thead className="sticky top-0 z-10 bg-slate-950 text-[10px] uppercase text-slate-400 border-b border-slate-800">
               <tr>
-                <th className="px-2.5 py-2.5 w-8">
+                <th className="px-1.5 py-1.5 w-6">
                   <input
                     type="checkbox"
                     checked={allVisibleSelected}
@@ -513,28 +513,28 @@ export default function AnalysisPage() {
                     title="Select all visible rows"
                   />
                 </th>
-                {cols.timestamp && <th className="px-2.5 py-2.5 whitespace-nowrap">Date &amp; Time</th>}
-                {cols.plate_flat && <th className="px-2.5 py-2.5 whitespace-nowrap">Vehicle &amp; Flat</th>}
-                {cols.vehicle_type && <th className="px-2.5 py-2.5 whitespace-nowrap">Type</th>}
-                {cols.owner_name && <th className="px-2.5 py-2.5 whitespace-nowrap">Member</th>}
-                {cols.status_action && <th className="px-2.5 py-2.5 whitespace-nowrap">Status &amp; Action</th>}
-                {cols.camera && <th className="px-2.5 py-2.5 whitespace-nowrap">Camera</th>}
-                {cols.confidence && <th className="px-2.5 py-2.5 whitespace-nowrap">Acc %</th>}
-                {cols.images && <th className="px-2.5 py-2.5 whitespace-nowrap">Images (Main · Marked · Plate)</th>}
-                <th className="px-2.5 py-2.5 text-right whitespace-nowrap">Del</th>
+                {cols.timestamp && <th className="px-1.5 py-1.5 whitespace-nowrap w-px">Time</th>}
+                {cols.plate_flat && <th className="px-1.5 py-1.5 whitespace-nowrap">Vehicle &amp; Flat</th>}
+                {cols.vehicle_type && <th className="px-1.5 py-1.5 whitespace-nowrap w-px">Type</th>}
+                {cols.owner_name && <th className="px-1.5 py-1.5 whitespace-nowrap">Member</th>}
+                {cols.status_action && <th className="px-1.5 py-1.5 whitespace-nowrap">Status &amp; Action</th>}
+                {cols.camera && <th className="px-1.5 py-1.5 whitespace-nowrap">Camera</th>}
+                {cols.confidence && <th className="px-1.5 py-1.5 whitespace-nowrap w-px">Acc</th>}
+                {cols.images && <th className="px-1.5 py-1.5 whitespace-nowrap w-px">Images (Main·Mark·Plate)</th>}
+                <th className="px-1.5 py-1.5 text-right whitespace-nowrap w-px">Del</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800">
               {loading ? (
                 <tr>
-                  <td colSpan={Math.max(3, Object.values(cols).filter(Boolean).length + 2)} className="px-4 py-8 text-center text-slate-400">
+                  <td colSpan={Math.max(3, Object.values(cols).filter(Boolean).length + 2)} className="px-4 py-6 text-center text-slate-400">
                     <RefreshCw className="h-4 w-4 animate-spin inline mr-2" />
                     Querying rolling logs...
                   </td>
                 </tr>
               ) : items.length === 0 ? (
                 <tr>
-                  <td colSpan={Math.max(3, Object.values(cols).filter(Boolean).length + 2)} className="px-4 py-8 text-center text-slate-500">
+                  <td colSpan={Math.max(3, Object.values(cols).filter(Boolean).length + 2)} className="px-4 py-6 text-center text-slate-500">
                     No logs match the selected filters.
                   </td>
                 </tr>
@@ -550,7 +550,7 @@ export default function AnalysisPage() {
                       : '');
                   return (
                     <tr key={row.id} className="hover:bg-slate-800/35">
-                      <td className="px-2.5 py-2">
+                      <td className="px-1.5 py-1">
                         <input
                           type="checkbox"
                           checked={selectedIds.includes(row.id)}
@@ -558,17 +558,16 @@ export default function AnalysisPage() {
                         />
                       </td>
                       {cols.timestamp && (
-                        <td className="px-2.5 py-2 text-slate-300 whitespace-nowrap">
-                          <div className="font-semibold text-white">
+                        <td className="px-1.5 py-1 text-slate-300 whitespace-nowrap">
+                          <div className="font-semibold text-[11px] text-white">
                             {tsValid
                               ? tsObj.toLocaleDateString(undefined, {
-                                  year: 'numeric',
                                   month: 'short',
                                   day: '2-digit',
                                 })
                               : '—'}
                           </div>
-                          <div className="font-mono text-[11px] text-emerald-300">
+                          <div className="font-mono text-[10px] text-emerald-300">
                             {tsValid
                               ? tsObj.toLocaleTimeString(undefined, {
                                   hour: '2-digit',
@@ -578,50 +577,50 @@ export default function AnalysisPage() {
                                 })
                               : '—'}
                           </div>
-                          <span className="inline-flex items-center gap-1 text-[10px] text-sky-400">
-                            <Clock className="h-3 w-3" />
+                          <span className="inline-flex items-center gap-0.5 text-[10px] text-sky-400">
+                            <Clock className="h-2.5 w-2.5" />
                             {(row.response_time_ms / 1000).toFixed(2)}s
                           </span>
                         </td>
                       )}
                       {cols.plate_flat && (
-                        <td className="px-2.5 py-2 whitespace-nowrap">
-                          <div className="flex flex-col items-start gap-1">
+                        <td className="px-1.5 py-1 whitespace-nowrap">
+                          <div className="flex flex-col items-start gap-0.5">
                             {row.detected_text ? (
                               <button
                                 type="button"
                                 onClick={() => setSelectedPlate(row.detected_text)}
-                                className={`font-mono font-bold px-2 py-0.5 rounded ${getAccuracyBorderClass(
+                                className={`font-mono text-[11px] font-bold px-1.5 py-0 rounded ${getAccuracyBorderClass(
                                   row.confidence
                                 )}`}
                               >
                                 {row.detected_text}
                               </button>
                             ) : (
-                              <span className="font-mono text-rose-300 border border-rose-500/60 px-2 py-0.5 rounded">
+                              <span className="font-mono text-[10px] text-rose-300 border border-rose-500/60 px-1.5 py-0 rounded">
                                 UNREADABLE
                               </span>
                             )}
-                            <span className="text-[11px] font-semibold text-slate-200">
+                            <span className="text-[10px] font-medium text-slate-300">
                               {row.flat_number ? `Flat ${row.flat_number}` : 'Non-Member'}
                             </span>
                           </div>
                         </td>
                       )}
                       {cols.vehicle_type && (
-                        <td className="px-2.5 py-2 whitespace-nowrap">
-                          <span className="inline-flex items-center rounded-md border border-slate-700 bg-slate-800/80 px-2 py-0.5 text-[11px] font-semibold text-sky-200">
+                        <td className="px-1.5 py-1 whitespace-nowrap">
+                          <span className="inline-flex items-center rounded border border-slate-700 bg-slate-800/80 px-1.5 py-0 text-[10px] font-semibold text-sky-200">
                             {row.vehicle_type || 'Unknown'}
                           </span>
                         </td>
                       )}
                       {cols.owner_name && (
-                        <td className="px-2.5 py-2 text-slate-300 whitespace-nowrap">
-                          <div className="font-medium text-white">{row.member_name || 'Non-Member'}</div>
+                        <td className="px-1.5 py-1 text-slate-300 whitespace-nowrap">
+                          <div className="font-medium text-[11px] text-white">{row.member_name || 'Non-Member'}</div>
                         </td>
                       )}
                       {cols.status_action && (
-                        <td className="px-2.5 py-2 space-y-1 whitespace-nowrap">
+                        <td className="px-1.5 py-1 space-y-0.5 whitespace-nowrap">
                           <div className="flex flex-wrap items-center gap-1">
                             {row.log_tag && (
                               <StatusBadge value={row.log_tag.replaceAll(' ', '_')} title={hoverReason} />
@@ -634,19 +633,19 @@ export default function AnalysisPage() {
                         </td>
                       )}
                       {cols.camera && (
-                        <td className="px-2.5 py-2 text-slate-300 whitespace-nowrap">
-                          <div>{row.camera_name}</div>
-                          <span className="text-[10px] font-bold text-sky-300">{row.camera_type}</span>
+                        <td className="px-1.5 py-1 text-slate-300 whitespace-nowrap">
+                          <div className="truncate max-w-[125px] text-[11px]" title={row.camera_name}>{row.camera_name}</div>
+                          <span className="text-[9px] font-bold text-sky-300">{row.camera_type}</span>
                         </td>
                       )}
                       {cols.confidence && (
-                        <td className="px-2.5 py-2 font-semibold text-white whitespace-nowrap">
+                        <td className="px-1.5 py-1 font-semibold text-[11px] text-white whitespace-nowrap">
                           {Math.round((row.confidence || 0) * 100)}%
                         </td>
                       )}
                       {cols.images && (
-                        <td className="px-2.5 py-2 whitespace-nowrap">
-                          <div className="flex items-center gap-1.5 shrink-0">
+                        <td className="px-1.5 py-1 whitespace-nowrap">
+                          <div className="flex items-center gap-1 shrink-0">
                             {(row.snapshot_urls || []).slice(0, 3).map((u, idx) => (
                               <button
                                 key={idx}
@@ -658,9 +657,9 @@ export default function AnalysisPage() {
                                 <img
                                   src={buildMediaUrl(u)}
                                   alt={['Main', 'Marked', 'Plate'][idx] || `Img ${idx + 1}`}
-                                  className="h-11 w-16 min-w-[64px] object-contain bg-slate-950"
+                                  className="h-9 w-14 min-w-[56px] object-contain bg-slate-950"
                                 />
-                                <span className="absolute bottom-0 inset-x-0 bg-slate-950/85 text-[8px] font-semibold text-slate-200 text-center leading-tight py-0.5">
+                                <span className="absolute bottom-0 inset-x-0 bg-slate-950/85 text-[8px] font-semibold text-slate-200 text-center leading-tight">
                                   {['Main', 'Marked', 'Plate'][idx]}
                                 </span>
                               </button>
@@ -668,15 +667,15 @@ export default function AnalysisPage() {
                           </div>
                         </td>
                       )}
-                      <td className="px-2.5 py-2 text-right">
+                      <td className="px-1.5 py-1 text-right">
                         <button
                           type="button"
                           disabled={deleting}
                           onClick={() => handleDeleteSingle(row)}
                           title="Delete log and saved images"
-                          className="rounded-lg border border-slate-700 hover:border-rose-500/60 hover:bg-rose-500/15 p-1.5 text-slate-400 hover:text-rose-300"
+                          className="rounded border border-slate-700 hover:border-rose-500/60 hover:bg-rose-500/15 p-1 text-slate-400 hover:text-rose-300"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          <Trash2 className="h-3 w-3" />
                         </button>
                       </td>
                     </tr>
