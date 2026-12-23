@@ -630,7 +630,34 @@ def run_all() -> None:
             },
         )
 
-        print("ALL 24 V2/V3 INTEGRATION CHECKS PASSED!")
+        # 26. 1-Click UI Boom Barrier Test Endpoint (MOCK, NONE, and HTTP @ password handling)
+        bt_mock = client.post(
+            "/api/barrier/test",
+            headers=admin_hdr,
+            json={"action": "open", "barrier_driver": "MOCK", "barrier_config": {}},
+        )
+        assert bt_mock.status_code == 200 and bt_mock.json()["accepted"] is True, bt_mock.text
+
+        bt_none = client.post(
+            "/api/barrier/test",
+            headers=admin_hdr,
+            json={"action": "open", "barrier_driver": "NONE", "barrier_config": {}},
+        )
+        assert bt_none.status_code == 200 and bt_none.json()["status"] == "NO_BARRIER", bt_none.text
+
+        bt_http_bad = client.post(
+            "/api/barrier/test",
+            headers=admin_hdr,
+            json={
+                "action": "open",
+                "barrier_driver": "HTTP_RELAY",
+                "barrier_config": {"http_open_urls": ["http://admin:Pass@123@127.0.0.1:59999/open"]},
+            },
+        )
+        assert bt_http_bad.status_code == 200 and bt_http_bad.json()["accepted"] is False, bt_http_bad.text
+        assert bt_http_bad.json()["driver_results"][0]["target"].endswith(":59999/open"), bt_http_bad.text
+
+        print("ALL 26 V2/V3 INTEGRATION CHECKS PASSED!")
 
 
 if __name__ == "__main__":

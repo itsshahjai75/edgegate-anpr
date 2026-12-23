@@ -55,6 +55,7 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
   const [exporting, setExporting] = useState('');
   const [showOverlay, setShowOverlay] = useState(true);
   const [busyBarrierId, setBusyBarrierId] = useState(null);
+  const [barrierFeedback, setBarrierFeedback] = useState({});
   const [togglingCamId, setTogglingCamId] = useState(null);
   const [checkingAll, setCheckingAll] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -132,7 +133,27 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
   const handleBarrier = async (cameraId, action) => {
     setBusyBarrierId(cameraId);
     try {
-      await api.post(`/api/barrier/${cameraId}/${action}`);
+      const res = await api.post(`/api/barrier/${cameraId}/${action}`);
+      const data = res.data || {};
+      const detail = (data.driver_results || []).map((r) => `${r.driver}: ${r.detail} (${r.duration_ms}ms)`).join(' | ');
+      setBarrierFeedback((prev) => ({
+        ...prev,
+        [cameraId]: {
+          ok: data.status !== 'ERROR',
+          text:
+            data.status === 'ERROR'
+              ? `ERROR: ${data.error || detail || 'Relay failed'}`
+              : `${data.status}: ${detail || 'Command sent'}`,
+        },
+      }));
+    } catch (err) {
+      setBarrierFeedback((prev) => ({
+        ...prev,
+        [cameraId]: {
+          ok: false,
+          text: `ERROR: ${err.response?.data?.detail || err.message || 'Request failed'}`,
+        },
+      }));
     } finally {
       setBusyBarrierId(null);
     }
@@ -476,6 +497,17 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                     )}
                   </div>
                 </div>
+                {barrierFeedback[cam.id] && (
+                  <div
+                    className={`px-4 py-1.5 text-[11px] font-mono border-t ${
+                      barrierFeedback[cam.id].ok
+                        ? 'border-emerald-500/30 bg-emerald-950/30 text-emerald-200'
+                        : 'border-rose-500/40 bg-rose-950/40 text-rose-200'
+                    }`}
+                  >
+                    {barrierFeedback[cam.id].text}
+                  </div>
+                )}
               </div>
             );
           })}

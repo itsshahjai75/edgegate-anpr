@@ -31,7 +31,7 @@ from typing import Optional
 DEFAULT_PORT = 18472
 APP_DISPLAY_NAME = "EdgeGate ANPR & Boom Barrier"
 APP_PUBLISHER = "EdgeGate Security Systems"
-APP_VERSION = "2.1.2"
+APP_VERSION = "2.1.3"
 WIN_UNINSTALL_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\EdgeGateANPR"
 WIN_RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 WIN_TASK_NAME = "EdgeGateANPR24x7"

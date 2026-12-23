@@ -37,6 +37,13 @@ class ReverseTriggerRequest(BaseModel):
     reason: Optional[str] = Field(default="External boom barrier open detected", max_length=160)
 
 
+class BarrierTestRequest(BaseModel):
+    action: str = Field(default="open", pattern="^(open|close)$")
+    barrier_driver: str = Field(default="MOCK", max_length=32)
+    barrier_config: dict = Field(default_factory=dict)
+    camera_id: int = 0
+
+
 def _trigger_async_reverse_capture(camera_id: int, trigger_source: str, operator: str) -> None:
     def _worker() -> None:
         with SessionLocal() as db:
@@ -70,6 +77,30 @@ def _trigger_async_reverse_capture(camera_id: int, trigger_source: str, operator
             )
 
     threading.Thread(target=_worker, name=f"reverse-log-{camera_id}", daemon=True).start()
+
+
+@router.post("/test", dependencies=[Depends(get_current_user)])
+def test_barrier_connection(
+    payload: BarrierTestRequest,
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Test Boom Barrier OPEN or CLOSE directly from Camera Setup UI and return exact HTTP/COM result."""
+    trace_id = f"BTEST-{uuid.uuid4().hex[:8].upper()}"
+    result = barrier_controller.test_command(
+        driver=payload.barrier_driver,
+        config=payload.barrier_config,
+        open_cmd=(payload.action == "open"),
+        camera_id=payload.camera_id,
+        trace_id=trace_id,
+    )
+    trace_logger.log(
+        "BARRIER_TEST",
+        f"User='{current_user.username}' action={payload.action.upper()} driver={result['driver']} "
+        f"accepted={result['accepted']} error={result.get('error')}",
+        level="INFO" if result["accepted"] else "WARN",
+        trace_id=trace_id,
+    )
+    return result
 
 
 @router.get("/status", dependencies=[Depends(get_current_user)])

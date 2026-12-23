@@ -418,6 +418,57 @@ class BarrierController:
                 "duration_ms": dt_ms,
             }
 
+    def test_command(
+        self,
+        *,
+        driver: str = "MOCK",
+        config: Optional[dict[str, Any]] = None,
+        open_cmd: bool = True,
+        camera_id: int = 0,
+        trace_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Execute a live single-shot barrier test command without altering state timers."""
+        cfg = _merge_global_relay_defaults(config)
+        driver_upper = _resolve_driver_name(driver)
+        action_label = "OPEN" if open_cmd else "CLOSE"
+
+        if driver_upper == "NONE":
+            return {
+                "accepted": False,
+                "status": "NO_BARRIER",
+                "action": action_label,
+                "driver": driver_upper,
+                "error": "Barrier Driver is set to NONE (Monitor Only). Select HTTP_RELAY, USB_RELAY, USB_AND_HTTP, or MOCK to test.",
+                "driver_results": [],
+            }
+
+        try:
+            ok, driver_results, err_msg = self._dispatch_command(
+                camera_id=camera_id,
+                driver_upper=driver_upper,
+                cfg=cfg,
+                open_cmd=open_cmd,
+                reason=f"UI_TEST_{action_label}",
+                trace_id=trace_id,
+            )
+            return {
+                "accepted": bool(ok),
+                "status": "OK" if ok else "ERROR",
+                "action": action_label,
+                "driver": driver_upper,
+                "error": err_msg,
+                "driver_results": driver_results,
+            }
+        except Exception as exc:
+            return {
+                "accepted": False,
+                "status": "ERROR",
+                "action": action_label,
+                "driver": driver_upper,
+                "error": str(exc),
+                "driver_results": [],
+            }
+
     def open_barrier(
         self,
         camera_id: int,
