@@ -58,12 +58,17 @@ class WebSocketHub:
 
         stale: list[WebSocket] = []
         for ws, meta in targets:
-            # Resident accounts only receive scan_event alerts for their own resident_id
+            # Resident accounts only receive events belonging to their own resident_id (or public service status)
             if meta.get("role") == "resident":
-                if event_type != "scan_event":
-                    continue
                 res_id = meta.get("resident_id")
-                if not res_id or data.get("resident_id") != res_id:
+                if event_type in ("scan_event", "scan_updated"):
+                    if not res_id or data.get("resident_id") != res_id:
+                        continue
+                elif event_type == "data_sync":
+                    target_res_id = data.get("resident_id")
+                    if not res_id or target_res_id != res_id:
+                        continue
+                elif event_type not in ("service_status",):
                     continue
             try:
                 await ws.send_json(payload)
@@ -84,6 +89,28 @@ class WebSocketHub:
             asyncio.run_coroutine_threadsafe(self.broadcast(event_type, data), loop)
         except Exception as exc:
             logger.debug("WebSocket threadsafe broadcast failed: %s", exc)
+
+    def broadcast_sync(
+        self,
+        domain: str,
+        action: str,
+        *,
+        entity_id: Optional[int] = None,
+        resident_id: Optional[int] = None,
+        extra: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Notify all connected Admin, Guard, and linked Resident portals/apps cleanly."""
+        payload: dict[str, Any] = {
+            "domain": domain,
+            "action": action,
+        }
+        if entity_id is not None:
+            payload["entity_id"] = entity_id
+        if resident_id is not None:
+            payload["resident_id"] = resident_id
+        if extra:
+            payload.update(extra)
+        self.broadcast_threadsafe("data_sync", payload)
 
     @property
     def client_count(self) -> int:

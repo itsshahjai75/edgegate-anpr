@@ -134,7 +134,7 @@ def list_available_serial_ports() -> dict:
     return {
         "serial_ports": ports,
         "recommended_server_port": settings.PORT,
-        "recommended_usb_port": DEFAULT_NON_CLASH_COM_PORT,
+        "recommended_usb_port": ports[0]["device"] if ports else "",
         "recommended_http_relay_example": "http://192.168.1.241:1880/relay/edgegate?turn=on",
     }
 

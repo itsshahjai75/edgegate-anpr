@@ -465,6 +465,10 @@ def _process_parsed_rows(
         f"User='{username}' file='{filename}' imported={imported_count}/{total_rows} "
         f"duplicates={dup_count} invalid={syntax_count} missing={missing_count}",
     )
+    from app.services.ws_hub import ws_hub
+
+    ws_hub.broadcast_sync("vehicles", "bulk_imported", extra={"imported_count": imported_count})
+    ws_hub.broadcast_sync("residents", "bulk_imported", extra={"imported_count": imported_count})
     return _serialize_batch(batch, replaced_count=replaced_count, skipped_count=skipped_count)
 
 
@@ -748,6 +752,10 @@ def resolve_batch_duplicates(
     )
     db.commit()
     db.refresh(batch)
+    from app.services.ws_hub import ws_hub
+
+    ws_hub.broadcast_sync("vehicles", "bulk_resolved", entity_id=batch_id)
+    ws_hub.broadcast_sync("residents", "bulk_resolved", entity_id=batch_id)
     return _serialize_batch(batch, replaced_count=replaced, skipped_count=skipped)
 
 

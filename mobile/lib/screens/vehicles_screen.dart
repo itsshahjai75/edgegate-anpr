@@ -4,8 +4,9 @@ import '../services/api_service.dart';
 
 class VehiclesScreen extends StatefulWidget {
   final ApiService api;
+  final int syncRevision;
 
-  const VehiclesScreen({super.key, required this.api});
+  const VehiclesScreen({super.key, required this.api, this.syncRevision = 0});
 
   @override
   State<VehiclesScreen> createState() => _VehiclesScreenState();
@@ -20,6 +21,14 @@ class _VehiclesScreenState extends State<VehiclesScreen> {
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant VehiclesScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.syncRevision != widget.syncRevision) {
+      _load();
+    }
   }
 
   @override

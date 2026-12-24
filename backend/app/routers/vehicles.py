@@ -12,6 +12,7 @@ from app.database import get_db
 from app.models import ResidentProfile, User, Vehicle
 from app.schemas import VehicleCreate, VehicleOut, VehicleUpdate, validate_plate_syntax
 from app.security import get_current_user
+from app.services.ws_hub import ws_hub
 
 
 router = APIRouter(
@@ -108,6 +109,13 @@ def create_vehicle(
     db.add(vehicle)
     db.commit()
     db.refresh(vehicle)
+    ws_hub.broadcast_sync(
+        "vehicles",
+        "created",
+        entity_id=vehicle.id,
+        resident_id=vehicle.resident_id,
+        extra={"plate_number": vehicle.plate_number},
+    )
     return VehicleOut.model_validate(vehicle)
 
 
@@ -152,6 +160,13 @@ def update_vehicle(
 
     db.commit()
     db.refresh(vehicle)
+    ws_hub.broadcast_sync(
+        "vehicles",
+        "updated",
+        entity_id=vehicle.id,
+        resident_id=vehicle.resident_id,
+        extra={"plate_number": vehicle.plate_number, "is_active": vehicle.is_active},
+    )
     return VehicleOut.model_validate(vehicle)
 
 
@@ -164,6 +179,13 @@ def toggle_vehicle(vehicle_id: int, db: Session = Depends(get_db)) -> VehicleOut
     vehicle.is_active = not vehicle.is_active
     db.commit()
     db.refresh(vehicle)
+    ws_hub.broadcast_sync(
+        "vehicles",
+        "toggled",
+        entity_id=vehicle.id,
+        resident_id=vehicle.resident_id,
+        extra={"plate_number": vehicle.plate_number, "is_active": vehicle.is_active},
+    )
     return VehicleOut.model_validate(vehicle)
 
 
@@ -177,6 +199,8 @@ def delete_vehicle(
     vehicle = db.query(Vehicle).filter(Vehicle.id == vehicle_id).first()
     if not vehicle:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found")
+    res_id = vehicle.resident_id
     db.delete(vehicle)
     db.commit()
+    ws_hub.broadcast_sync("vehicles", "deleted", entity_id=vehicle_id, resident_id=res_id)
     return {"status": "deleted", "id": vehicle_id}

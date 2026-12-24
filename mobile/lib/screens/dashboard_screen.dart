@@ -7,12 +7,14 @@ class DashboardScreen extends StatefulWidget {
   final ApiService api;
   final Map<int, String> barrierStatuses;
   final List<ScanEventModel> liveScans;
+  final int syncRevision;
 
   const DashboardScreen({
     super.key,
     required this.api,
     required this.barrierStatuses,
     required this.liveScans,
+    this.syncRevision = 0,
   });
 
   @override
@@ -29,6 +31,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void initState() {
     super.initState();
     _loadData();
+  }
+
+  @override
+  void didUpdateWidget(covariant DashboardScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.syncRevision != widget.syncRevision) {
+      _loadData();
+    }
   }
 
   Future<void> _loadData() async {

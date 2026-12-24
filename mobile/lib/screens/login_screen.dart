@@ -201,7 +201,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     ),
                     const SizedBox(height: 12),
                     const Text(
-                      'EdgeGate Mobile v2.1.4 · Subscription Licensed',
+                      'EdgeGate Mobile v2.1.5 · Subscription Licensed',
                       textAlign: TextAlign.center,
                       style: TextStyle(fontSize: 11, color: Colors.white54),
                     ),

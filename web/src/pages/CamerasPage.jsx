@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import api, { buildMediaUrl } from '../api/client';
+import SmoothCameraFeed from '../components/SmoothCameraFeed';
 import StatusBadge from '../components/StatusBadge';
 
 const CAM_CREDS_STORAGE_KEY = 'edgegate_saved_camera_creds_v1';
@@ -42,6 +43,20 @@ function safeDecode(val) {
   }
 }
 
+function humanizeRtspUrl(url) {
+  const raw = String(url || '').trim();
+  if (!raw.toLowerCase().startsWith('rtsp://') || !raw.includes('%')) return raw;
+  const body = raw.slice(7);
+  const slashIdx = body.indexOf('/');
+  const authority = slashIdx === -1 ? body : body.slice(0, slashIdx);
+  const path = slashIdx === -1 ? '' : body.slice(slashIdx + 1);
+  const lastAt = authority.lastIndexOf('@');
+  if (lastAt === -1) return raw;
+  const userInfo = authority.slice(0, lastAt);
+  const hostPart = authority.slice(lastAt + 1);
+  return `rtsp://${safeDecode(userInfo)}@${hostPart}${path ? `/${path}` : ''}`;
+}
+
 function buildRtspUrl({ brand = 'cpplus_sub', ip = '192.168.1.200', port = '554', user = 'admin', pass = '', channel = 1 }) {
   const cleanIp = String(ip || '192.168.1.200').trim();
   const cleanUser = safeDecode(String(user || '').trim());
@@ -51,8 +66,9 @@ function buildRtspUrl({ brand = 'cpplus_sub', ip = '192.168.1.200', port = '554'
   if (brand === 'cpplus_main') path = `cam/realmonitor?channel=${ch}&subtype=0`;
   else if (brand === 'hik_sub') path = `Streaming/Channels/${ch}02`;
   else if (brand === 'hik_main') path = `Streaming/Channels/${ch}01`;
+  // Keep @ readable in UI; backend resolve_capture_source safely encodes '@' internally
   const auth = cleanUser
-    ? `${encodeURIComponent(cleanUser)}${cleanPass ? `:${encodeURIComponent(cleanPass)}` : ''}@`
+    ? `${cleanUser}${cleanPass ? `:${cleanPass}` : ''}@`
     : '';
   return `rtsp://${auth}${cleanIp}:${port || '554'}/${path}`;
 }
@@ -153,7 +169,7 @@ export default function CamerasPage({ serviceStatus }) {
   const [httpCloseUrls, setHttpCloseUrls] = useState('');
   const [httpUsername, setHttpUsername] = useState('');
   const [httpPassword, setHttpPassword] = useState('');
-  const [usbPortsText, setUsbPortsText] = useState('COM17');
+  const [usbPortsText, setUsbPortsText] = useState('');
   const [relayPolicy, setRelayPolicy] = useState('ANY');
   const [reverseSensorUrl, setReverseSensorUrl] = useState('');
   const [nvrBrand, setNvrBrand] = useState('cpplus_sub');
@@ -199,6 +215,14 @@ export default function CamerasPage({ serviceStatus }) {
 
   useEffect(() => {
     loadCameras();
+    const onSync = (e) => {
+      const d = e.detail || {};
+      if (d.domain === 'cameras' || d.domain === 'settings' || d.domain === 'service' || d.event === 'settings_updated') {
+        loadCameras();
+      }
+    };
+    window.addEventListener('edgegate:sync', onSync);
+    return () => window.removeEventListener('edgegate:sync', onSync);
   }, []);
 
   const runAutoDiscover = async (applyDefaults = false) => {
@@ -298,7 +322,7 @@ export default function CamerasPage({ serviceStatus }) {
     setHttpCloseUrls('');
     setHttpUsername(nextUser);
     setHttpPassword(nextPass);
-    setUsbPortsText('COM17');
+    setUsbPortsText(availablePorts?.[0]?.device || '');
     setRelayPolicy('ANY');
     setReverseSensorUrl('');
     setModalProbe(null);
@@ -327,7 +351,7 @@ export default function CamerasPage({ serviceStatus }) {
     const existingUsb =
       Array.isArray(cfg.usb_ports) && cfg.usb_ports.length
         ? cfg.usb_ports.join(', ')
-        : cfg.serial_port || 'COM17';
+        : cfg.serial_port || availablePorts?.[0]?.device || '';
 
     setEditingId(cam.id);
     if (parsedRtsp) {
@@ -345,7 +369,7 @@ export default function CamerasPage({ serviceStatus }) {
     }
     setForm({
       name: cam.name,
-      source_url: cam.source_url,
+      source_url: humanizeRtspUrl(cam.source_url),
       gate_name: cam.gate_name,
       camera_type: cam.camera_type || 'ENTRY',
       speed_profile: cam.speed_profile || 'HIGH_SPEED_25KMH',
@@ -418,7 +442,7 @@ export default function CamerasPage({ serviceStatus }) {
             http_open_url: httpList[0] || '',
             ...httpAuthFields,
             usb_ports: usbList,
-            serial_port: usbList[0] || 'COM17',
+            serial_port: usbList[0] || '',
             pulse_seconds: 1.0,
             relay_policy: relayPolicy,
             dual_policy: relayPolicy,
@@ -676,9 +700,7 @@ export default function CamerasPage({ serviceStatus }) {
             : live.status || 'ONLINE';
           const isLiveCard = Boolean(liveCardIds[cam.id]);
           const snapTick = snapTickMap[cam.id] || 0;
-          const previewUrl = isLiveCard
-            ? buildMediaUrl(`/api/cameras/${cam.id}/stream?overlay=true`)
-            : buildMediaUrl(`/api/cameras/${cam.id}/snapshot?overlay=true&v=${snapTick}`);
+          const snapshotSrc = buildMediaUrl(`/api/cameras/${cam.id}/snapshot?overlay=true`);
 
           return (
             <div
@@ -701,21 +723,19 @@ export default function CamerasPage({ serviceStatus }) {
                 </div>
               </div>
 
-              {/* Flicker-Free Preview: Snapshot by default (Low RAM) with 1-Click Live Video toggle */}
+              {/* Zero-Flicker Double-Buffered Camera Feed */}
               <div className="relative aspect-video rounded-xl overflow-hidden bg-slate-950 border border-slate-800 flex items-center justify-center">
-                <img
-                  src={previewUrl}
+                <SmoothCameraFeed
+                  src={snapshotSrc}
                   alt={`${cam.name} preview`}
-                  onError={(e) => {
-                    e.currentTarget.style.display = 'none';
-                  }}
-                  onLoad={(e) => {
-                    e.currentTarget.style.display = 'block';
-                  }}
-                  className="w-full h-full object-contain"
+                  live={isLiveCard}
+                  refreshTick={snapTick}
+                  intervalMs={240}
+                  ecoIntervalMs={2800}
+                  fallbackLabel={`${cam.name} standby — click Watch Live or Test`}
                 />
                 <span className="absolute top-2 left-2 rounded bg-slate-950/85 border border-slate-700 px-2 py-0.5 text-[10px] font-mono text-slate-300">
-                  {isLiveCard ? 'LIVE STREAM' : 'SNAPSHOT (LOW RAM)'} {live.resolution ? `· ${live.resolution}` : ''} {live.fps ? `· ${live.fps} FPS` : ''}
+                  {isLiveCard ? 'LIVE (FLICKER-FREE)' : 'ECO SNAPSHOT'} {live.resolution ? `· ${live.resolution}` : ''} {live.fps ? `· ${live.fps} FPS` : ''}
                 </span>
                 <div className="absolute top-2 right-2 flex items-center gap-1.5">
                   {!isLiveCard && (
@@ -749,7 +769,7 @@ export default function CamerasPage({ serviceStatus }) {
               </div>
 
               <div className="rounded-lg bg-slate-950 px-3 py-2 text-xs font-mono text-slate-300 truncate border border-slate-800">
-                {cam.source_url}
+                {humanizeRtspUrl(cam.source_url)}
               </div>
 
               <div className="grid grid-cols-2 gap-2 text-xs text-slate-400">
@@ -1013,13 +1033,15 @@ export default function CamerasPage({ serviceStatus }) {
                   </div>
                 )}
                 {modalPreviewLive && form.source_url && (
-                  <div className="aspect-video bg-black rounded-lg overflow-hidden border border-slate-800">
-                    <img
+                  <div className="aspect-video bg-black rounded-lg overflow-hidden border border-slate-800 flex items-center justify-center">
+                    <SmoothCameraFeed
                       src={buildMediaUrl(
-                        `/api/cameras/preview-stream?source_url=${encodeURIComponent(form.source_url)}`
+                        `/api/cameras/preview-snapshot?source_url=${encodeURIComponent(form.source_url)}`
                       )}
+                      live
+                      intervalMs={260}
                       alt="Live Preview"
-                      className="w-full h-full object-contain"
+                      fallbackLabel="Waiting for stream — verify IP, Password & Channel"
                     />
                   </div>
                 )}
@@ -1034,7 +1056,7 @@ export default function CamerasPage({ serviceStatus }) {
                     Auto-Saved Camera / NVR Credentials (Auto-builds RTSP URL syntax live)
                   </span>
                   <span className="text-[10px] text-emerald-300">
-                    Special chars like @ auto-encoded cleanly for RTSP
+                    Type normal password (even with @) — handled internally in backend without showing %40
                   </span>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -1295,36 +1317,51 @@ export default function CamerasPage({ serviceStatus }) {
                 </div>
               )}
               {(form.barrier_driver === 'USB_RELAY' || form.barrier_driver === 'USB_AND_HTTP') && (
-                <div>
-                  <label className="block text-xs text-slate-300 mb-1">
-                    USB Serial COM Ports (comma-separated for 2+ USB relays, non-default e.g. COM17, COM18)
-                  </label>
+                <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="block text-xs font-semibold text-slate-200">
+                      USB Relay Serial Port (Auto-Detected from PC)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={loadCameras}
+                      className="rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/25"
+                    >
+                      Re-Scan USB Ports
+                    </button>
+                  </div>
+                  {availablePorts.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {availablePorts.map((p) => {
+                        const isSelected = parseTargets(usbPortsText).includes(p.device);
+                        return (
+                          <button
+                            key={p.device}
+                            type="button"
+                            onClick={() => setUsbPortsText(p.device)}
+                            className={`rounded-lg border px-2.5 py-1 text-[11px] font-mono transition ${
+                              isSelected
+                                ? 'border-emerald-500 bg-emerald-500/20 text-emerald-200 font-bold'
+                                : 'border-slate-700 bg-slate-900 text-sky-300 hover:border-sky-400'
+                            }`}
+                          >
+                            Auto-Detected: {p.device} {p.description ? `(${p.description})` : ''}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                      No USB Relay cable detected on this PC. Plug in USB relay &amp; click Re-Scan, or use Network API / Monitor Only.
+                    </div>
+                  )}
                   <input
                     type="text"
                     value={usbPortsText}
                     onChange={(e) => setUsbPortsText(e.target.value)}
-                    placeholder="COM17, COM18"
+                    placeholder={availablePorts?.[0]?.device ? `Selected: ${availablePorts[0].device}` : 'Optional manual COM port (e.g. COM4)'}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
                   />
-                  {availablePorts.length > 0 && (
-                    <div className="mt-1.5 flex flex-wrap gap-1">
-                      {availablePorts.map((p) => (
-                        <button
-                          key={p.device}
-                          type="button"
-                          onClick={() => {
-                            const cur = parseTargets(usbPortsText);
-                            if (!cur.includes(p.device)) {
-                              setUsbPortsText([...cur, p.device].join(', '));
-                            }
-                          }}
-                          className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] font-mono text-sky-300 hover:bg-slate-700"
-                        >
-                          + {p.device}
-                        </button>
-                      ))}
-                    </div>
-                  )}
                 </div>
               )}
 

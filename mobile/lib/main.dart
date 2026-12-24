@@ -33,6 +33,7 @@ class _EdgeGateAppState extends State<EdgeGateApp> {
 
   AppBootState _boot = AppBootState.loading;
   int _tabIndex = 0;
+  int _syncRevision = 0;
   bool _wsConnected = false;
   final Map<int, String> _barrierStatuses = {};
   final List<ScanEventModel> _liveScans = [];
@@ -125,6 +126,29 @@ class _EdgeGateAppState extends State<EdgeGateApp> {
       return;
     }
 
+    if (evt == 'service_status' || evt == 'settings_updated' || evt == 'data_sync' || evt == 'camera_status') {
+      if (mounted) {
+        setState(() => _syncRevision++);
+      }
+      return;
+    }
+
+    if (evt == 'scan_updated') {
+      final scan = ScanEventModel.fromJson(payload);
+      if (mounted) {
+        setState(() {
+          _syncRevision++;
+          final idx = _liveScans.indexWhere((s) => s.id != null && s.id == scan.id);
+          if (idx >= 0) {
+            _liveScans[idx] = scan;
+          } else {
+            _liveScans.insert(0, scan);
+          }
+        });
+      }
+      return;
+    }
+
     if (evt == 'scan_event') {
       final scan = ScanEventModel.fromJson(payload);
       if (mounted) {
@@ -182,13 +206,15 @@ class _EdgeGateAppState extends State<EdgeGateApp> {
             api: _api,
             barrierStatuses: _barrierStatuses,
             liveScans: _liveScans,
+            syncRevision: _syncRevision,
           ),
-          VehiclesScreen(api: _api),
+          VehiclesScreen(api: _api, syncRevision: _syncRevision),
           CompaniesScreen(api: _api),
-          CamerasScreen(api: _api),
+          CamerasScreen(api: _api, syncRevision: _syncRevision),
           SettingsScreen(
             api: _api,
             wsConnected: _wsConnected,
+            syncRevision: _syncRevision,
             onLogout: _logout,
             onServerUpdated: _checkServerState,
           ),

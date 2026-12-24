@@ -4,8 +4,9 @@ import '../services/api_service.dart';
 
 class CamerasScreen extends StatefulWidget {
   final ApiService api;
+  final int syncRevision;
 
-  const CamerasScreen({super.key, required this.api});
+  const CamerasScreen({super.key, required this.api, this.syncRevision = 0});
 
   @override
   State<CamerasScreen> createState() => _CamerasScreenState();
@@ -19,6 +20,14 @@ class _CamerasScreenState extends State<CamerasScreen> {
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant CamerasScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.syncRevision != widget.syncRevision) {
+      _load();
+    }
   }
 
   Future<void> _load() async {
@@ -35,10 +44,12 @@ class _CamerasScreenState extends State<CamerasScreen> {
     final nameCtrl = TextEditingController(text: existing?.name ?? '');
     final gateCtrl = TextEditingController(text: existing?.gateName ?? 'Main Gate');
     final urlCtrl = TextEditingController(
-      text: existing?.sourceUrl ?? 'rtsp://admin:password@192.168.1.200:554/Streaming/Channels/101',
+      text: existing?.sourceUrl ?? 'rtsp://admin:password@192.168.1.200:554/cam/realmonitor?channel=1&subtype=1',
     );
-    final cdCtrl = TextEditingController(text: '${existing?.cooldownSeconds ?? 10}');
-    String driver = existing?.barrierDriver ?? 'MOCK';
+    final cdCtrl = TextEditingController(text: '${existing?.cooldownSeconds ?? 5}');
+    String driver = existing?.barrierDriver ?? 'NONE';
+    const drivers = ['NONE', 'MOCK', 'USB_AND_HTTP', 'HTTP_RELAY', 'USB_RELAY'];
+    if (!drivers.contains(driver)) driver = 'NONE';
 
     final ok = await showDialog<bool>(
       context: context,
@@ -63,8 +74,8 @@ class _CamerasScreenState extends State<CamerasScreen> {
               DropdownButtonFormField<String>(
                 initialValue: driver,
                 decoration: const InputDecoration(labelText: 'Barrier Driver'),
-                items: const ['MOCK', 'USB_AND_HTTP', 'HTTP_RELAY', 'USB_RELAY']
-                    .map((d) => DropdownMenuItem(value: d, child: Text(d)))
+                items: const ['NONE', 'MOCK', 'USB_AND_HTTP', 'HTTP_RELAY', 'USB_RELAY']
+                    .map((d) => DropdownMenuItem(value: d, child: Text(d == 'NONE' ? 'NONE (Monitor Only)' : d)))
                     .toList(),
                 onChanged: (v) {
                   if (v != null) driver = v;

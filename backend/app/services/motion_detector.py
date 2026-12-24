@@ -23,10 +23,11 @@ def crop_normalized_roi(frame: np.ndarray, roi: dict[str, Any]) -> np.ndarray:
 class ROIMotionDetector:
     """Detects vehicle-shaped motion inside focused plate_roi (and optional windshield_roi)."""
 
-    def __init__(self, diff_threshold: int = 24, min_changed_ratio: float = 0.020) -> None:
+    def __init__(self, diff_threshold: int = 24, min_changed_ratio: float = 0.024) -> None:
         self.diff_threshold = diff_threshold
         self.min_changed_ratio = min_changed_ratio
         self._prev_gray: dict[int, np.ndarray] = {}
+        self._osd_mask_applied: bool = True
 
     def reset(self, camera_id: int) -> None:
         self._prev_gray.pop(camera_id, None)
@@ -102,9 +103,17 @@ class ROIMotionDetector:
         *,
         include_windshield: bool = False,
     ) -> tuple[bool, float]:
-        """Return (vehicle_motion_detected, changed_ratio) focusing on plate ROI for 2W/3W/4W/Heavy."""
+        """Return (vehicle_motion_detected, changed_ratio) focusing on plate ROI while ignoring OSD clock strips."""
         plate_crop = crop_normalized_roi(frame, plate_roi)
         p_small = cv2.resize(cv2.cvtColor(plate_crop, cv2.COLOR_BGR2GRAY), (192, 96))
+
+        # Automatically mask camera OSD clock/banner top/bottom 10% if plate_roi spans frame edges
+        ry = float(plate_roi.get("y", 0.0))
+        rh = float(plate_roi.get("h", 1.0))
+        if ry <= 0.06 and rh >= 0.70:
+            p_small[:10, :] = 128
+        if (ry + rh) >= 0.94 and rh >= 0.70:
+            p_small[-10:, :] = 128
 
         if include_windshield:
             wind_crop = crop_normalized_roi(frame, windshield_roi)

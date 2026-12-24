@@ -12,6 +12,7 @@ from app.models import SystemSetting, User
 from app.schemas import SystemSettingsOut, SystemSettingsUpdate
 from app.security import get_current_user
 from app.services.service_control import set_service_enabled
+from app.services.ws_hub import ws_hub
 
 
 router = APIRouter(
@@ -66,4 +67,7 @@ def update_settings(
             actor_user_id=current_user.id,
             actor_username=current_user.username,
         )
-    return _load_settings(db)
+    latest = _load_settings(db)
+    ws_hub.broadcast_threadsafe("settings_updated", latest.model_dump())
+    ws_hub.broadcast_sync("settings", "updated")
+    return latest

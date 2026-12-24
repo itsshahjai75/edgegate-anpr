@@ -169,6 +169,12 @@ export default function App() {
 
     if (payload.event === 'service_status') {
       setServiceStatus(payload);
+      window.dispatchEvent(new CustomEvent('edgegate:sync', { detail: { domain: 'service', ...payload } }));
+      return;
+    }
+
+    if (payload.event === 'settings_updated' || payload.event === 'data_sync') {
+      window.dispatchEvent(new CustomEvent('edgegate:sync', { detail: payload }));
       return;
     }
 
@@ -188,11 +194,13 @@ export default function App() {
 
     if (payload.event === 'camera_status') {
       setCameraStatuses((prev) => ({ ...prev, [payload.camera_id]: payload }));
+      window.dispatchEvent(new CustomEvent('edgegate:sync', { detail: { domain: 'cameras', ...payload } }));
       return;
     }
 
     if (payload.event === 'scan_updated') {
       setLiveEvents((prev) => [payload, ...prev].slice(0, 50));
+      window.dispatchEvent(new CustomEvent('edgegate:sync', { detail: { domain: 'scans', action: 'updated', ...payload } }));
       return;
     }
 

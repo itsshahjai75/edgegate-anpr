@@ -12,6 +12,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote, unquote
 
 import cv2
 import numpy as np
@@ -37,7 +38,7 @@ DEFAULT_HEALTH_CHECK_INTERVAL_SECONDS = 15 * 60  # 15 minutes
 
 
 def _sanitize_stream_url(url: str) -> str:
-    """Auto-escape unescaped '@' inside RTSP/HTTP passwords (e.g. Infra@312 -> Infra%40312)."""
+    """Safely percent-encode special characters (e.g. '@' in passwords like Infra@312 -> Infra%40312) strictly on backend."""
     if "://" not in url:
         return url
     scheme, rest = url.split("://", 1)
@@ -46,14 +47,18 @@ def _sanitize_stream_url(url: str) -> str:
     slash_idx = rest.find("/")
     authority = rest if slash_idx == -1 else rest[:slash_idx]
     tail = "" if slash_idx == -1 else rest[slash_idx:]
-    if authority.count("@") <= 1:
+    if "@" not in authority:
         return url
     userinfo, hostpart = authority.rsplit("@", 1)
     if ":" in userinfo:
         user, pwd = userinfo.split(":", 1)
-        safe_pwd = pwd.replace("@", "%40")
-        return f"{scheme}://{user}:{safe_pwd}@{hostpart}{tail}"
-    return f"{scheme}://{userinfo.replace('@', '%40')}@{hostpart}{tail}"
+        raw_user = unquote(user) if "%" in user else user
+        raw_pwd = unquote(pwd) if "%" in pwd else pwd
+        safe_user = quote(raw_user, safe="-._~")
+        safe_pwd = quote(raw_pwd, safe="-._~!$'*+,")
+        return f"{scheme}://{safe_user}:{safe_pwd}@{hostpart}{tail}"
+    raw_user = unquote(userinfo) if "%" in userinfo else userinfo
+    return f"{scheme}://{quote(raw_user, safe='-._~')}@{hostpart}{tail}"
 
 
 def resolve_capture_source(source_url: str) -> tuple[str | int, bool]:
@@ -107,6 +112,9 @@ class CameraWorker:
         self._last_sensor_poll: float = 0.0
         self._has_company_logos: bool = False
         self._motion_detector = ROIMotionDetector()
+        self._active_burst_until: float = 0.0
+        self._consecutive_fail_count: int = 0
+        self._source_url: str = ""
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -332,9 +340,10 @@ class CameraWorker:
                 continue
 
             source, is_file = resolve_capture_source(cam.source_url)
+            self._source_url = cam.source_url
             if is_file and not Path(str(source)).exists():
                 self._set_status("OFFLINE", f"Video file not found: {source}")
-                self._stop_event.wait(2.0)
+                self._stop_event.wait(3.0)
                 continue
 
             cap = (
@@ -343,11 +352,17 @@ class CameraWorker:
                 else cv2.VideoCapture(source)
             )
             if not cap.isOpened():
-                self._set_status("RECONNECTING", f"Unable to open source: {cam.source_url}")
+                self._consecutive_fail_count += 1
+                backoff_secs = min(30.0, 2.0 * (2 ** min(4, self._consecutive_fail_count - 1)))
+                self._set_status(
+                    "RECONNECTING",
+                    f"Unable to open source (retry in {int(backoff_secs)}s — prevents camera account lockout)",
+                )
                 cap.release()
-                self._stop_event.wait(2.0)
+                self._stop_event.wait(backoff_secs)
                 continue
 
+            self._consecutive_fail_count = 0
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             for prop_name, prop_val in (
                 ("CAP_PROP_OPEN_TIMEOUT_MSECS", 5000),
@@ -372,29 +387,38 @@ class CameraWorker:
                         self._set_status("SERVICE_PAUSED")
                         break
 
+                    now = time.monotonic()
+                    in_active_burst = now < self._active_burst_until
+                    min_frame_interval = 0.075 if in_active_burst else 0.18
+
+                    # Drain buffer cheaply with grab() during idle frames without decoding heavy full-res H264 bitmaps
+                    if (now - last_store_mono) < min_frame_interval:
+                        if not is_file:
+                            cap.grab()
+                            self._stop_event.wait(0.015)
+                        continue
+
                     ok, frame = cap.read()
                     if not ok or frame is None:
                         if is_file:
                             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                             self._stop_event.wait(0.05)
                             continue
-                        self._set_status("RECONNECTING", "Stream read failed; reconnecting")
+                        self._consecutive_fail_count += 1
+                        self._set_status("RECONNECTING", "Stream read failed; backing off safely")
                         break
 
                     loop_ticks += 1
-                    now = time.monotonic()
-                    # Pace heavy 25-60fps streams to ~12fps processing & downscale >1280px frames to cut 4K RAM by ~9x
-                    if (now - last_store_mono) < 0.08:
-                        continue
                     last_store_mono = now
+                    max_w = 1280 if in_active_burst else 960
 
                     h, w = frame.shape[:2]
                     self._resolution = f"{w}x{h}"
-                    if w > 1280:
-                        scale_cap = 1280.0 / float(w)
+                    if w > max_w:
+                        scale_cap = float(max_w) / float(w)
                         frame = cv2.resize(
                             frame,
-                            (1280, max(1, int(h * scale_cap))),
+                            (max_w, max(1, int(h * scale_cap))),
                             interpolation=cv2.INTER_AREA,
                         )
                     frame_count += 1
@@ -407,9 +431,13 @@ class CameraWorker:
                     with self._frame_lock:
                         self._latest_frame = frame
                         self._frame_seq += 1
-                        if now - self._last_ring_mono >= 0.12:
-                            self._frame_ring.append((now, frame))
-                            self._last_ring_mono = now
+                        # Only retain multi-frame ring buffer during active vehicle motion; keep zero ring RAM when idle
+                        if in_active_burst:
+                            if now - self._last_ring_mono >= 0.12:
+                                self._frame_ring.append((now, frame))
+                                self._last_ring_mono = now
+                        elif self._frame_ring:
+                            self._frame_ring.clear()
                         self._last_frame_at = iso_utc_now()
                         self._last_frame_mono = now
 
@@ -480,6 +508,7 @@ class CameraWorker:
                             include_windshield=self._has_company_logos,
                         )
                         if motion and not self._scan_busy.is_set():
+                            self._active_burst_until = now + 3.5
                             self._scan_busy.set()
                             self._scan_busy_since = now
                             self._scan_executor.submit(
@@ -777,6 +806,11 @@ class CameraManager:
             workers = list(self._workers.values())
         return [w.get_status() for w in workers]
 
+    def get_all_statuses_with_url(self) -> list[dict[str, Any]]:
+        with self._lock:
+            workers = list(self._workers.values())
+        return [{**w.get_status(), "source_url": w._source_url} for w in workers]
+
     def capture_3_angle_frames(self, camera_id: int) -> tuple[Optional[np.ndarray], list[np.ndarray]]:
         """Capture 3 sequential frames (Approach, Center, Pass) for reverse logging."""
         worker = self.get_worker(camera_id)
@@ -818,7 +852,21 @@ class CameraManager:
 
     @staticmethod
     def test_source_connection(source_url: str) -> dict[str, Any]:
-        """Probe a camera URL once and return connectivity + frame metadata."""
+        """Probe a camera URL safely; reuses any active worker stream to avoid duplicate RTSP sessions."""
+        norm_url = source_url.strip()
+        for w in camera_manager.get_all_statuses_with_url():
+            if w.get("source_url") == norm_url and w.get("status") == "ONLINE" and w.get("resolution"):
+                parts = str(w["resolution"]).split("x")
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    return {
+                        "reachable": True,
+                        "source_url": source_url,
+                        "width": int(parts[0]),
+                        "height": int(parts[1]),
+                        "fps": w.get("fps", 0.0),
+                        "reused_active_stream": True,
+                    }
+
         source, is_file = resolve_capture_source(source_url)
         if is_file and not Path(str(source)).exists():
             return {
@@ -826,7 +874,19 @@ class CameraManager:
                 "source_url": source_url,
                 "error": f"File not found: {source}",
             }
-        cap = cv2.VideoCapture(source)
+        use_ffmpeg = (
+            not is_file
+            and not isinstance(source, int)
+            and str(source).lower().startswith(("rtsp://", "rtsps://", "http://", "https://"))
+        )
+        cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG) if use_ffmpeg else cv2.VideoCapture(source)
+        for prop_name, prop_val in (
+            ("CAP_PROP_OPEN_TIMEOUT_MSECS", 5000),
+            ("CAP_PROP_READ_TIMEOUT_MSECS", 5000),
+        ):
+            prop = getattr(cv2, prop_name, None)
+            if prop is not None:
+                cap.set(prop, prop_val)
         try:
             if not cap.isOpened():
                 return {

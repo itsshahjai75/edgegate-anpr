@@ -202,9 +202,8 @@ class BarrierController:
         ports = _parse_multi_targets(cfg.get("usb_ports")) + _parse_multi_targets(
             cfg.get("serial_port")
         )
-        # Deduplicate preserving order
-        unique = list(dict.fromkeys(ports))
-        return unique if unique else [DEFAULT_NON_CLASH_COM_PORT]
+        # Return only explicit ports configured/detected (never silently open a guessed port)
+        return list(dict.fromkeys(ports))
 
     @staticmethod
     def _extract_http_urls(cfg: dict[str, Any], action: str) -> list[str]:
@@ -270,6 +269,8 @@ class BarrierController:
         http_urls: list[str] = []
         if driver_upper in ("USB_RELAY", "USB_AND_HTTP"):
             usb_ports = self._extract_usb_ports(cfg)
+            if not usb_ports and driver_upper == "USB_RELAY":
+                usb_ports = [""]  # Triggers clear missing-COM-port message
         if driver_upper in ("HTTP_RELAY", "USB_AND_HTTP"):
             http_urls = self._extract_http_urls(cfg, action_label.lower())
             if not http_urls:

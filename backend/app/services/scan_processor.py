@@ -564,11 +564,20 @@ class ScanProcessor:
                 )
             logo_ms = round((time.perf_counter() - t_logo0) * 1000.0, 2)
 
-            # Vehicle-only filter on live ROI motion triggers: do not log pedestrians, distant half-cars, or 0% unreadable motion
+            # Vehicle-only filter on live ROI motion triggers:
+            # Skip empty frames, pedestrians, and noisy false OSD/glare reads (no digits or <25% conf when unregistered)
+            plate_has_digits = bool(plate_res.plate_text and any(c.isdigit() for c in plate_res.plate_text))
+            plausible_plate = (
+                plate_res.detected
+                and (
+                    plate_res.plate_text in plate_map
+                    or (len(plate_res.plate_text) >= 5 and plate_has_digits and float(plate_res.confidence or 0.0) >= 0.25)
+                )
+            )
             if (
                 source_label == "ROI_MOTION_TRIGGER"
                 and vehicle_only_mode
-                and not plate_res.detected
+                and not plausible_plate
                 and not logo_res.matched
             ):
                 self._mark_cooldown(

@@ -33,6 +33,7 @@ from app.schemas import (
 )
 from app.security import get_current_user, get_current_user_media
 from app.services.logo_matcher import logo_matcher
+from app.services.ws_hub import ws_hub
 
 
 router = APIRouter(
@@ -124,6 +125,7 @@ def create_company(
     db.add(company)
     db.commit()
     db.refresh(company)
+    ws_hub.broadcast_sync("companies", "created", entity_id=company.id)
     return _serialize_company(company)
 
 
@@ -183,6 +185,7 @@ def update_company(
 
     db.commit()
     db.refresh(company)
+    ws_hub.broadcast_sync("companies", "updated", entity_id=company.id)
     return _serialize_company(company)
 
 
@@ -208,6 +211,7 @@ def delete_company(company_id: int, db: Session = Depends(get_db)) -> dict:
     if company_dir.exists():
         shutil.rmtree(company_dir, ignore_errors=True)
 
+    ws_hub.broadcast_sync("companies", "deleted", entity_id=company_id)
     return {"status": "deleted", "id": company_id}
 
 
@@ -281,6 +285,7 @@ async def upload_company_logos(
 
     db.commit()
     db.refresh(company)
+    ws_hub.broadcast_sync("companies", "images_updated", entity_id=company_id)
     return _serialize_company(company)
 
 
@@ -338,4 +343,5 @@ def delete_company_logo_image(
     if str(file_path).startswith(str(LOGOS_DIR.resolve())) and file_path.exists():
         file_path.unlink(missing_ok=True)
 
+    ws_hub.broadcast_sync("companies", "images_updated", entity_id=company_id)
     return {"status": "deleted", "company_id": company_id, "image_id": image_id}

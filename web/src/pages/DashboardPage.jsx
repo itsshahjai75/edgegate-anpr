@@ -27,6 +27,7 @@ import MapResidentModal from '../components/MapResidentModal';
 import PaginationBar from '../components/PaginationBar';
 import PlateHistoryModal, { getAccuracyBorderClass } from '../components/PlateHistoryModal';
 import ScanImageLightbox from '../components/ScanImageLightbox';
+import SmoothCameraFeed from '../components/SmoothCameraFeed';
 import StatusBadge from '../components/StatusBadge';
 
 function connectivityBadge(conn) {
@@ -87,6 +88,14 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
 
   useEffect(() => {
     fetchInitial();
+    const onSync = (e) => {
+      const d = e.detail || {};
+      if (['cameras', 'vehicles', 'residents', 'settings', 'scans', 'service'].includes(d.domain) || d.event === 'settings_updated') {
+        fetchInitial();
+      }
+    };
+    window.addEventListener('edgegate:sync', onSync);
+    return () => window.removeEventListener('edgegate:sync', onSync);
   }, []);
 
   useEffect(() => {
@@ -381,11 +390,9 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
             const barrier = barrierStates[cam.id] || { status: 'CLOSED', driver: cam.barrier_driver };
             const isLiveCard = Boolean(livePreviewCams[cam.id]);
             const snapTick = snapTickMap[cam.id] || 0;
-            const streamUrl = isLiveCard
-              ? buildMediaUrl(`/api/cameras/${cam.id}/stream?overlay=${showOverlay ? 'true' : 'false'}`)
-              : buildMediaUrl(
-                  `/api/cameras/${cam.id}/snapshot?overlay=${showOverlay ? 'true' : 'false'}&v=${snapTick}`
-                );
+            const snapshotSrc = buildMediaUrl(
+              `/api/cameras/${cam.id}/snapshot?overlay=${showOverlay ? 'true' : 'false'}`
+            );
 
             return (
               <div
@@ -464,16 +471,14 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                 )}
 
                 <div className="relative bg-slate-950 aspect-video flex items-center justify-center">
-                  <img
-                    src={streamUrl}
+                  <SmoothCameraFeed
+                    src={snapshotSrc}
                     alt={cam.name}
-                    onError={(e) => {
-                      e.currentTarget.style.display = 'none';
-                    }}
-                    onLoad={(e) => {
-                      e.currentTarget.style.display = 'block';
-                    }}
-                    className="w-full h-full object-contain"
+                    live={isLiveCard}
+                    refreshTick={snapTick}
+                    intervalMs={240}
+                    ecoIntervalMs={2800}
+                    fallbackLabel={`${cam.name} standby`}
                   />
                   <div className="absolute top-2 right-2 flex items-center gap-1.5">
                     {!isLiveCard && (

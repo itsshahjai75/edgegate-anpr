@@ -86,6 +86,14 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
 
   useEffect(() => {
     loadAll();
+    const onSync = (e) => {
+      const d = e.detail || {};
+      if (d.domain === 'settings' || d.domain === 'service' || d.event === 'settings_updated') {
+        loadAll();
+      }
+    };
+    window.addEventListener('edgegate:sync', onSync);
+    return () => window.removeEventListener('edgegate:sync', onSync);
   }, []);
 
   const refreshTraceLogs = async () => {
@@ -487,27 +495,46 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
           </div>
 
           <div>
-            <label className="block text-xs text-slate-300 mb-1">
-              Global USB Relay Serial Ports (comma-separated, non-default e.g. COM17, COM18)
-            </label>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label className="block text-xs text-slate-300">
+                Global USB Relay Serial Port (Auto-Detected from PC)
+              </label>
+              <button
+                type="button"
+                onClick={loadAll}
+                className="rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/25"
+              >
+                Re-Scan USB
+              </button>
+            </div>
             <input
               type="text"
               value={settings.usb_relay_port}
               onChange={(e) => setSettings({ ...settings, usb_relay_port: e.target.value })}
-              placeholder="COM17, COM18 or /dev/ttyUSB0"
+              placeholder={
+                availablePorts.length > 0
+                  ? `Detected: ${availablePorts[0].device}`
+                  : 'Leave blank if no USB Relay (Monitor Only / Network API)'
+              }
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
             />
-            {availablePorts.length > 0 && (
-              <div className="mt-1.5 flex flex-wrap gap-1">
+            {availablePorts.length > 0 ? (
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
                 {availablePorts.map((p) => (
-                  <span
+                  <button
                     key={p.device}
-                    className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] font-mono text-sky-300"
+                    type="button"
+                    onClick={() => setSettings({ ...settings, usb_relay_port: p.device })}
+                    className="rounded border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-2 py-0.5 text-[10px] font-mono text-emerald-200"
                   >
-                    Detected: {p.device}
-                  </span>
+                    Use {p.device} {p.description ? `(${p.description})` : ''}
+                  </button>
                 ))}
               </div>
+            ) : (
+              <p className="mt-1 text-[10px] text-slate-400">
+                No USB Relay detected on this PC — COM port is NOT needed for Monitor-Only or Network API mode.
+              </p>
             )}
           </div>
 

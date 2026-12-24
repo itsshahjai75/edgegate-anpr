@@ -133,6 +133,15 @@ export default function VehiclesPage() {
     loadVehicles();
     loadResidents();
     loadLatestBatch();
+    const onSync = (e) => {
+      const d = e.detail || {};
+      if (d.domain === 'vehicles' || d.domain === 'residents' || d.domain === 'scans') {
+        loadVehicles();
+        loadResidents();
+      }
+    };
+    window.addEventListener('edgegate:sync', onSync);
+    return () => window.removeEventListener('edgegate:sync', onSync);
   }, [search, activeOnly]);
 
   const openCreateVehicle = () => {

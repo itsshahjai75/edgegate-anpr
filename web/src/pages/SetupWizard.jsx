@@ -11,6 +11,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import api, { buildMediaUrl, getSavedServerUrl, setAuthSession, setSavedServerUrl } from '../api/client';
+import SmoothCameraFeed from '../components/SmoothCameraFeed';
 
 const CAM_CREDS_STORAGE_KEY = 'edgegate_saved_camera_creds_v1';
 
@@ -64,15 +65,14 @@ export default function SetupWizard({ onCompleted }) {
   const [autoOpenPct, setAutoOpenPct] = useState(50);
   const [guardConfirmMinPct, setGuardConfirmMinPct] = useState(0);
   const [httpRelayUrl, setHttpRelayUrl] = useState('http://192.168.1.241:1880/relay/edgegate?turn=on');
-  const [usbPort, setUsbPort] = useState('COM17');
+  const [usbPort, setUsbPort] = useState('');
 
+  // Keep user-facing password human-readable (@ stays @); backend converts internally
   const computedSourceUrl =
     sourcePreset === 'rtsp'
       ? `rtsp://${
           rtspUser
-            ? `${encodeURIComponent(safeDecode(rtspUser))}${
-                rtspPass ? `:${encodeURIComponent(safeDecode(rtspPass))}` : ''
-              }@`
+            ? `${safeDecode(rtspUser)}${rtspPass ? `:${safeDecode(rtspPass)}` : ''}@`
             : ''
         }${rtspIp}:554/${rtspPath.replace(/^\/+/, '')}`
       : customUrl;
@@ -484,13 +484,15 @@ export default function SetupWizard({ onCompleted }) {
                   </div>
                 )}
                 {showLivePreview && (
-                  <div className="aspect-video bg-black rounded-lg overflow-hidden border border-slate-800">
-                    <img
+                  <div className="aspect-video bg-black rounded-lg overflow-hidden border border-slate-800 flex items-center justify-center">
+                    <SmoothCameraFeed
                       src={buildMediaUrl(
-                        `/api/cameras/preview-stream?source_url=${encodeURIComponent(computedSourceUrl)}`
+                        `/api/cameras/preview-snapshot?source_url=${encodeURIComponent(computedSourceUrl)}`
                       )}
+                      live
+                      intervalMs={260}
                       alt="Camera Setup Live Preview"
-                      className="w-full h-full object-contain"
+                      fallbackLabel="Waiting for stream — verify Camera IP, Username & Password"
                     />
                   </div>
                 )}

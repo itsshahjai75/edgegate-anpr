@@ -79,8 +79,8 @@ def _probe_tcp(ip: str, port: int, timeout: float = 0.22) -> bool:
         return s.connect_ex((ip, port)) == 0
 
 
-def scan_lan_devices(quick: bool = True) -> dict[str, Any]:
-    """Scan local /24 subnet for RTSP cameras (554/8554) and HTTP/Node-RED barrier relays (1880/80)."""
+def scan_lan_devices(quick: bool = True, include_relays: bool = False) -> dict[str, Any]:
+    """Passive TCP port scan on /24 LAN for RTSP cameras (554/8554) without sending auth probes or touching relays."""
     lan_ip = get_lan_ip()
     if lan_ip == "127.0.0.1":
         return {"lan_ip": lan_ip, "cameras": [], "http_relays": []}
@@ -88,7 +88,6 @@ def scan_lan_devices(quick: bool = True) -> dict[str, Any]:
     net = ipaddress.ip_network(f"{lan_ip}/24", strict=False)
     hosts = [str(ip) for ip in net.hosts() if str(ip) != lan_ip]
     if quick:
-        # Prioritize common CCTV/IoT static ranges (.1-.30, .100-.254) for <1.2s scan
         hosts = [
             h
             for h in hosts
@@ -97,15 +96,16 @@ def scan_lan_devices(quick: bool = True) -> dict[str, Any]:
 
     cameras: list[dict[str, Any]] = []
     http_relays: list[dict[str, Any]] = []
+    ports_to_check = (554, 8554, 1880) if include_relays else (554, 8554)
 
     def check_host(ip: str) -> list[tuple[str, int]]:
         open_ports: list[tuple[str, int]] = []
-        for p in (554, 8554, 1880):
-            if _probe_tcp(ip, p, timeout=0.18):
+        for p in ports_to_check:
+            if _probe_tcp(ip, p, timeout=0.16):
                 open_ports.append((ip, p))
         return open_ports
 
-    with ThreadPoolExecutor(max_workers=48) as pool:
+    with ThreadPoolExecutor(max_workers=32) as pool:
         futures = [pool.submit(check_host, ip) for ip in hosts]
         for fut in as_completed(futures):
             try:
@@ -115,8 +115,9 @@ def scan_lan_devices(quick: bool = True) -> dict[str, Any]:
                             {
                                 "ip": ip,
                                 "port": port,
-                                "suggested_rtsp_url": f"rtsp://admin:password@{ip}:{port}/Streaming/Channels/101",
-                                "label": f"IP Camera at {ip}:{port}",
+                                # Suggest Sub-Stream URL by default so EdgeGate never hogs Main HD streams or locks accounts
+                                "suggested_rtsp_url": f"rtsp://admin:password@{ip}:{port}/cam/realmonitor?channel=1&subtype=1",
+                                "label": f"IP Camera at {ip}:{port} (Sub-Stream)",
                             }
                         )
                     elif port == 1880:
@@ -141,10 +142,10 @@ def scan_lan_devices(quick: bool = True) -> dict[str, Any]:
 
 
 def auto_discover_all(*, include_webcams: bool = False, include_lan: bool = True) -> dict[str, Any]:
-    """Run hardware discovery for zero-tech automatic setup pre-filling."""
+    """Run passive hardware discovery for zero-tech setup; keeps Boom Barrier NONE unless explicitly enabled."""
     usb_ports = scan_usb_serial_ports()
     webcams = scan_local_webcams() if include_webcams else []
-    lan = scan_lan_devices(quick=True) if include_lan else {"lan_ip": get_lan_ip(), "cameras": [], "http_relays": []}
+    lan = scan_lan_devices(quick=True, include_relays=False) if include_lan else {"lan_ip": get_lan_ip(), "cameras": [], "http_relays": []}
 
     recommended_usb = usb_ports[0]["device"] if usb_ports else ""
     recommended_http = (
@@ -152,14 +153,8 @@ def auto_discover_all(*, include_webcams: bool = False, include_lan: bool = True
         if lan["http_relays"]
         else ""
     )
-    if recommended_usb and recommended_http:
-        recommended_driver = "USB_AND_HTTP"
-    elif recommended_usb:
-        recommended_driver = "USB_RELAY"
-    elif recommended_http:
-        recommended_driver = "HTTP_RELAY"
-    else:
-        recommended_driver = "MOCK"
+    # Always default to NONE (Monitor Only) so EdgeGate never claims relays or clashes with existing systems
+    recommended_driver = "NONE"
 
     return {
         "lan_ip": lan["lan_ip"],

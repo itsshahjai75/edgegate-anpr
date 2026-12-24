@@ -76,6 +76,14 @@ export default function AnalysisPage() {
 
   useEffect(() => {
     fetchAnalysis();
+    const onSync = (e) => {
+      const d = e.detail || {};
+      if (['scans', 'vehicles', 'residents', 'cameras'].includes(d.domain)) {
+        fetchAnalysis();
+      }
+    };
+    window.addEventListener('edgegate:sync', onSync);
+    return () => window.removeEventListener('edgegate:sync', onSync);
   }, [filters.sort, filters.status, filters.trigger_tag, filters.vehicle_type, filters.camera_type]);
 
   const handleExport = async (kind, exportAll = false) => {

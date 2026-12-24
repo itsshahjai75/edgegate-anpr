@@ -20,6 +20,7 @@ from app.schemas import (
     validate_plate_syntax,
 )
 from app.security import get_current_user, hash_password
+from app.services.ws_hub import ws_hub
 
 
 router = APIRouter(
@@ -204,6 +205,7 @@ def create_resident(
 
     db.commit()
     db.refresh(resident)
+    ws_hub.broadcast_sync("residents", "created", entity_id=resident.id, resident_id=resident.id)
     return ResidentOut.model_validate(resident)
 
 
@@ -243,6 +245,7 @@ def update_resident(
 
     db.commit()
     db.refresh(resident)
+    ws_hub.broadcast_sync("residents", "updated", entity_id=resident.id, resident_id=resident.id)
     return ResidentOut.model_validate(resident)
 
 
@@ -259,6 +262,7 @@ def delete_resident(
     db.query(User).filter(User.resident_id == resident_id).delete(synchronize_session=False)
     db.delete(resident)
     db.commit()
+    ws_hub.broadcast_sync("residents", "deleted", entity_id=resident_id, resident_id=resident_id)
     return {"status": "deleted", "id": resident_id}
 
 
@@ -346,4 +350,6 @@ def map_plate_to_resident(
 
     db.commit()
     db.refresh(vehicle)
+    ws_hub.broadcast_sync("vehicles", "mapped", entity_id=vehicle.id, resident_id=resident.id)
+    ws_hub.broadcast_sync("residents", "updated", entity_id=resident.id, resident_id=resident.id)
     return VehicleOut.model_validate(vehicle)

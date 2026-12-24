@@ -63,6 +63,7 @@ def create_camera(
     db.commit()
     db.refresh(cam)
     camera_manager.sync_camera(cam.id, cam.is_active)
+    ws_hub.broadcast_sync("cameras", "created", entity_id=cam.id)
     return CameraOut.from_orm_camera(cam)
 
 
@@ -116,6 +117,7 @@ def update_camera(
     db.commit()
     db.refresh(cam)
     camera_manager.sync_camera(cam.id, cam.is_active)
+    ws_hub.broadcast_sync("cameras", "updated", entity_id=cam.id)
     return CameraOut.from_orm_camera(cam)
 
 
@@ -138,6 +140,7 @@ def update_camera_roi(
     db.commit()
     db.refresh(cam)
     camera_manager.sync_camera(cam.id, cam.is_active)
+    ws_hub.broadcast_sync("cameras", "roi_updated", entity_id=cam.id)
     return CameraOut.from_orm_camera(cam)
 
 
@@ -197,4 +200,5 @@ def delete_camera(camera_id: int, db: Session = Depends(get_db)) -> dict:
     camera_manager.remove_worker(camera_id)
     db.delete(cam)
     db.commit()
+    ws_hub.broadcast_sync("cameras", "deleted", entity_id=camera_id)
     return {"status": "deleted", "id": camera_id}

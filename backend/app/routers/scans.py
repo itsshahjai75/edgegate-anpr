@@ -257,6 +257,7 @@ def bulk_delete_scan_logs(
         )
     )
     db.commit()
+    ws_hub.broadcast_sync("scans", "bulk_deleted")
     return {
         "deleted_scans": deleted_scans,
         "deleted_files": deleted_files,
@@ -285,6 +286,7 @@ def delete_single_scan_log(
         )
     )
     db.commit()
+    ws_hub.broadcast_sync("scans", "deleted", entity_id=scan_id)
     return {
         "id": scan_id,
         "deleted_scans": deleted_scans,
@@ -342,6 +344,7 @@ def bulk_delete_scan_logs(
         )
     )
     db.commit()
+    ws_hub.broadcast_sync("scans", "bulk_deleted")
     return {
         "deleted_scans": deleted_scans,
         "deleted_files": deleted_files,

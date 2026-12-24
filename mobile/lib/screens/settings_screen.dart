@@ -5,6 +5,7 @@ import '../services/api_service.dart';
 class SettingsScreen extends StatefulWidget {
   final ApiService api;
   final bool wsConnected;
+  final int syncRevision;
   final VoidCallback onLogout;
   final VoidCallback onServerUpdated;
 
@@ -12,6 +13,7 @@ class SettingsScreen extends StatefulWidget {
     super.key,
     required this.api,
     required this.wsConnected,
+    this.syncRevision = 0,
     required this.onLogout,
     required this.onServerUpdated,
   });
@@ -38,6 +40,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   @override
+  void didUpdateWidget(covariant SettingsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.syncRevision != widget.syncRevision) {
+      _load();
+    }
+  }
+
+  @override
   void dispose() {
     _urlCtrl.dispose();
     _cooldownCtrl.dispose();
@@ -55,7 +65,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       setState(() {
         _health = h;
         _settings = s;
-        _barrierMode = s.barrierMode;
+        const modes = ['NONE', 'MOCK', 'USB_AND_HTTP', 'HTTP_RELAY', 'USB_RELAY'];
+        _barrierMode = modes.contains(s.barrierMode) ? s.barrierMode : 'NONE';
         _cooldownCtrl.text = '${s.defaultCooldownSeconds}';
       });
     } finally {
@@ -207,7 +218,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 const SizedBox(height: 10),
                 DropdownButtonFormField<String>(
                   initialValue: _barrierMode,
-                  items: const ['MOCK', 'USB_AND_HTTP', 'HTTP_RELAY', 'USB_RELAY']
+                  items: const ['NONE', 'MOCK', 'USB_AND_HTTP', 'HTTP_RELAY', 'USB_RELAY']
                       .map((m) => DropdownMenuItem(value: m, child: Text(m)))
                       .toList(),
                   onChanged: (v) {

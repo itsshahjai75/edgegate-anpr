@@ -76,6 +76,62 @@ def test_arbitrary_source_url(payload: dict) -> dict:
     return camera_manager.test_source_connection(url)
 
 
+@router.get("/preview-snapshot")
+async def preview_source_snapshot(
+    source_url: str = Query(..., min_length=3),
+    _user=Depends(get_current_user_media),
+) -> Response:
+    """Single-frame snapshot preview for camera modal (reuses running worker if present; zero continuous stream load)."""
+    from app.services.camera_manager import resolve_capture_source
+
+    clean_url = source_url.strip()
+    with SessionLocal_safe() as sdb:
+        matched = sdb.query(Camera.id).filter(Camera.source_url == clean_url).first()
+        if matched:
+            w = camera_manager.get_worker(int(matched[0]))
+            if w is not None:
+                jpg = w.get_latest_jpeg(overlay=False)
+                if jpg is not None:
+                    return Response(
+                        content=jpg,
+                        media_type="image/jpeg",
+                        headers={"Cache-Control": "no-store", "X-Frame-Seq": str(w._frame_seq)},
+                    )
+
+    src, is_file = resolve_capture_source(clean_url)
+    use_ffmpeg = isinstance(src, str) and (
+        src.lower().startswith(("rtsp://", "rtsps://", "http://", "https://")) or is_file
+    )
+    cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG) if use_ffmpeg else cv2.VideoCapture(src)
+    for prop_name, prop_val in (
+        ("CAP_PROP_OPEN_TIMEOUT_MSECS", 4000),
+        ("CAP_PROP_READ_TIMEOUT_MSECS", 4000),
+    ):
+        prop = getattr(cv2, prop_name, None)
+        if prop is not None:
+            cap.set(prop, prop_val)
+    try:
+        if cap.isOpened():
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                fh, fw = frame.shape[:2]
+                if fw > 720:
+                    scale = 720.0 / float(fw)
+                    frame = cv2.resize(frame, (720, max(1, int(fh * scale))), interpolation=cv2.INTER_AREA)
+                enc_ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                if enc_ok:
+                    return Response(
+                        content=buf.tobytes(),
+                        media_type="image/jpeg",
+                        headers={"Cache-Control": "no-store"},
+                    )
+    finally:
+        cap.release()
+
+    placeholder = _offline_placeholder_jpeg("Camera Offline - Check IP / Password / Channel", (248, 113, 113))
+    return Response(content=placeholder, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
 @router.get("/preview-stream")
 async def preview_source_mjpeg(
     source_url: str = Query(..., min_length=3),
@@ -201,46 +257,70 @@ def test_camera_connection(camera_id: int, db: Session = Depends(get_db)) -> dic
 
 
 @router.get("/{camera_id}/snapshot")
-def get_camera_snapshot(
+async def get_camera_snapshot(
     camera_id: int,
     overlay: bool = Query(default=False),
     _user=Depends(get_current_user_media),
     db: Session = Depends(get_db),
 ) -> Response:
-    """Return the latest JPEG frame from the camera proxy (authenticated)."""
+    """Return latest cached JPEG frame from the active camera worker (zero extra RTSP sessions)."""
     cam = db.query(Camera).filter(Camera.id == camera_id).first()
     if not cam:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
 
-    worker = (
-        camera_manager.ensure_worker(camera_id)
-        if (cam.is_active and is_service_enabled())
-        else camera_manager.get_worker(camera_id)
-    )
+    if not is_service_enabled():
+        return Response(
+            content=_offline_placeholder_jpeg(f"{cam.name}: SERVICE PAUSED", accent=(251, 191, 36)),
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
+    if not cam.is_active:
+        return Response(
+            content=_offline_placeholder_jpeg(f"{cam.name}: PAUSED BY ADMIN", accent=(56, 189, 248)),
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    worker = camera_manager.ensure_worker(camera_id)
     jpg = worker.get_latest_jpeg(overlay=overlay, camera=cam) if worker else None
+    if jpg is None and worker is not None:
+        # Wait briefly if worker just started opening the feed instead of opening a second competing connection
+        for _ in range(5):
+            await asyncio.sleep(0.08)
+            jpg = worker.get_latest_jpeg(overlay=overlay, camera=cam)
+            if jpg is not None:
+                break
+
     if jpg is None:
         from app.services.camera_manager import resolve_capture_source
 
-        src, _ = resolve_capture_source(cam.source_url)
-        cap = cv2.VideoCapture(src)
-        try:
-            ok, frame = cap.read()
-            if ok and frame is not None:
-                if overlay:
-                    frame = draw_roi_overlay(frame, cam)
-                enc_ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                if enc_ok:
-                    jpg = buf.tobytes()
-        finally:
-            cap.release()
+        src, is_file = resolve_capture_source(cam.source_url)
+        # Only fall back to single-shot open for local files/webcams; never open extra competing RTSP TCP sessions
+        is_rtsp = isinstance(src, str) and src.lower().startswith(("rtsp://", "rtsps://"))
+        if not is_rtsp:
+            cap = cv2.VideoCapture(src)
+            try:
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    if overlay:
+                        frame = draw_roi_overlay(frame, cam)
+                    enc_ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                    if enc_ok:
+                        jpg = buf.tobytes()
+            finally:
+                cap.release()
 
     if jpg is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Camera stream currently unavailable",
-        )
+        jpg = _offline_placeholder_jpeg(f"{cam.name}: CONNECTING...")
 
-    return Response(content=jpg, media_type="image/jpeg")
+    return Response(
+        content=jpg,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Frame-Seq": str(worker._frame_seq if worker else 0),
+        },
+    )
 
 
 def _offline_placeholder_jpeg(label: str, accent: tuple[int, int, int] = (160, 175, 195)) -> bytes:

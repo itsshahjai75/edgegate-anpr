@@ -1,7 +1,7 @@
 name: edgegate_anpr
 description: Internet-Proof Edge ANPR, 5-Angle Windshield Logo & Boom Barrier Mobile Console
 publish_to: 'none'
-version: 2.1.4+6
+version: 2.1.5+7
 
 environment:
   sdk: '>=3.2.0 <4.0.0'
