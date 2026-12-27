@@ -11,6 +11,7 @@ from app.database import get_db
 from app.models import SystemSetting, User
 from app.schemas import SystemSettingsOut, SystemSettingsUpdate
 from app.security import get_current_user
+from app.services.maintenance_scheduler import maintenance_scheduler
 from app.services.service_control import set_service_enabled
 from app.services.ws_hub import ws_hub
 
@@ -67,6 +68,8 @@ def update_settings(
             actor_user_id=current_user.id,
             actor_username=current_user.username,
         )
+    if "auto_restart_hours" in updates:
+        maintenance_scheduler.notify_schedule_updated()
     latest = _load_settings(db)
     ws_hub.broadcast_threadsafe("settings_updated", latest.model_dump())
     ws_hub.broadcast_sync("settings", "updated")

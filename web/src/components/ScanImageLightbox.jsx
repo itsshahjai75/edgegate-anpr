@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, X } from 'lucide-react';
-import { buildMediaUrl } from '../api/client';
+import { buildMediaUrl, parseUtcDate } from '../api/client';
 import { getAccuracyBorderClass } from './PlateHistoryModal';
 
 const SLOTS = [
@@ -71,7 +71,7 @@ export default function ScanImageLightbox({ scan, initialIndex = 0, onClose }) {
             </span>
             <span className="text-slate-400">
               · {scan.camera_name} ({scan.camera_type || 'ENTRY'}) ·{' '}
-              {scan.timestamp ? new Date(scan.timestamp).toLocaleString() : ''}
+              {scan.timestamp ? parseUtcDate(scan.timestamp).toLocaleString() : ''}
             </span>
           </div>
           <button

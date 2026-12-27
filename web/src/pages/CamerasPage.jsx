@@ -27,6 +27,8 @@ const EMPTY_CAM = {
   gate_name: 'Main Gate',
   camera_type: 'ENTRY',
   speed_profile: 'HIGH_SPEED_25KMH',
+  stream_mode: 'AUTO_BEST',
+  windshield_enabled: false,
   is_active: true,
   plate_confidence_threshold: 0.5,
   logo_confidence_threshold: 0.72,
@@ -193,6 +195,7 @@ export default function CamerasPage({ serviceStatus }) {
   const [roiCam, setRoiCam] = useState(null);
   const [plateRoi, setPlateRoi] = useState({ x: 0.1, y: 0.5, w: 0.8, h: 0.4 });
   const [windRoi, setWindRoi] = useState({ x: 0.2, y: 0.1, w: 0.6, h: 0.35 });
+  const [windshieldEnabledRoi, setWindshieldEnabledRoi] = useState(false);
   const [activeRoiTarget, setActiveRoiTarget] = useState('plate');
   const [dragStart, setDragStart] = useState(null);
   const [error, setError] = useState('');
@@ -316,6 +319,8 @@ export default function CamerasPage({ serviceStatus }) {
       ...EMPTY_CAM,
       name: cameras.length ? `Gate Camera ${cameras.length + 1}` : 'Main Gate Camera',
       source_url: autoUrl,
+      stream_mode: 'AUTO_BEST',
+      windshield_enabled: false,
       barrier_driver: 'NONE',
     });
     setHttpRelayUrls('http://192.168.1.241:1880/relay/edgegate?turn=on');
@@ -330,10 +335,6 @@ export default function CamerasPage({ serviceStatus }) {
     setModalPreviewLive(false);
     setError('');
     setModalOpen(true);
-    // Only probe LAN/USB hardware passively without overwriting saved user creds
-    if (!saved.pass && cameras.length === 0) {
-      runAutoDiscover(true);
-    }
   };
 
   const openEdit = (cam) => {
@@ -373,6 +374,8 @@ export default function CamerasPage({ serviceStatus }) {
       gate_name: cam.gate_name,
       camera_type: cam.camera_type || 'ENTRY',
       speed_profile: cam.speed_profile || 'HIGH_SPEED_25KMH',
+      stream_mode: cam.stream_mode || 'AUTO_BEST',
+      windshield_enabled: Boolean(cam.windshield_enabled),
       is_active: cam.is_active,
       plate_confidence_threshold: cam.plate_confidence_threshold,
       logo_confidence_threshold: cam.logo_confidence_threshold,
@@ -604,6 +607,7 @@ export default function CamerasPage({ serviceStatus }) {
     setRoiCam(cam);
     setPlateRoi(cam.plate_roi);
     setWindRoi(cam.windshield_roi);
+    setWindshieldEnabledRoi(Boolean(cam.windshield_enabled));
     setActiveRoiTarget('plate');
   };
 
@@ -642,6 +646,11 @@ export default function CamerasPage({ serviceStatus }) {
       plate_roi: plateRoi,
       windshield_roi: windRoi,
     });
+    if (Boolean(roiCam.windshield_enabled) !== Boolean(windshieldEnabledRoi)) {
+      await api.put(`/api/cameras/${roiCam.id}`, {
+        windshield_enabled: Boolean(windshieldEnabledRoi),
+      });
+    }
     setRoiCam(null);
     await loadCameras();
   };
@@ -773,8 +782,14 @@ export default function CamerasPage({ serviceStatus }) {
               </div>
 
               <div className="grid grid-cols-2 gap-2 text-xs text-slate-400">
-                <div>Plate Threshold: {(cam.plate_confidence_threshold * 100).toFixed(0)}%</div>
-                <div>Logo Threshold: {(cam.logo_confidence_threshold * 100).toFixed(0)}%</div>
+                <div>
+                  Stream: {cam.stream_mode || 'AUTO_BEST'} · Plate Cutoff: {(cam.plate_confidence_threshold * 100).toFixed(0)}%
+                </div>
+                <div>
+                  {cam.windshield_enabled
+                    ? `Windshield ROI: ON (Logo ${(cam.logo_confidence_threshold * 100).toFixed(0)}%)`
+                    : 'Mode: Number Plate Focus (Windshield OFF)'}
+                </div>
               </div>
 
               {live.last_checked_at && (
@@ -930,7 +945,7 @@ export default function CamerasPage({ serviceStatus }) {
                   />
                 </div>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs text-slate-300 mb-1">Camera Type (Entry / Exit)</label>
                   <select
@@ -951,6 +966,18 @@ export default function CamerasPage({ serviceStatus }) {
                   >
                     <option value="HIGH_SPEED_25KMH">20-25 km/h Fast Gate Scan (Recommended)</option>
                     <option value="STANDARD">Standard Speed</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-300 mb-1">Resolution / Channel Mode</label>
+                  <select
+                    value={form.stream_mode || 'AUTO_BEST'}
+                    onChange={(e) => setForm({ ...form, stream_mode: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                  >
+                    <option value="AUTO_BEST">Auto Best (HD + Sub Fallback)</option>
+                    <option value="MAIN_STREAM">Main Stream (Sharpest Day/Night)</option>
+                    <option value="SUB_STREAM">Sub-Stream (Low Bandwidth)</option>
                   </select>
                 </div>
               </div>
@@ -1182,6 +1209,18 @@ export default function CamerasPage({ serviceStatus }) {
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
                   />
                 </div>
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2.5 flex items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.windshield_enabled)}
+                    onChange={(e) => setForm({ ...form, windshield_enabled: e.target.checked })}
+                  />
+                  <span>
+                    Enable Windshield ROI &amp; Logo Tracking <span className="text-slate-400">(Optional — keep OFF for Number Plate focus)</span>
+                  </span>
+                </label>
               </div>
               <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1452,29 +1491,45 @@ export default function CamerasPage({ serviceStatus }) {
               </button>
             </div>
 
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => setActiveRoiTarget('plate')}
-                className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${
-                  activeRoiTarget === 'plate'
-                    ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300'
-                    : 'border-slate-700 bg-slate-950 text-slate-400'
-                }`}
-              >
-                Draw License Plate ROI (Green)
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveRoiTarget('windshield')}
-                className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${
-                  activeRoiTarget === 'windshield'
-                    ? 'border-amber-400 bg-amber-500/20 text-amber-300'
-                    : 'border-slate-700 bg-slate-950 text-slate-400'
-                }`}
-              >
-                Draw Windshield Logo ROI (Amber)
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveRoiTarget('plate')}
+                  className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+                    activeRoiTarget === 'plate'
+                      ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300'
+                      : 'border-slate-700 bg-slate-950 text-slate-400'
+                  }`}
+                >
+                  Draw License Plate ROI (Main Focus)
+                </button>
+                {windshieldEnabledRoi && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveRoiTarget('windshield')}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+                      activeRoiTarget === 'windshield'
+                        ? 'border-amber-400 bg-amber-500/20 text-amber-300'
+                        : 'border-slate-700 bg-slate-950 text-slate-400'
+                    }`}
+                  >
+                    Draw Windshield ROI (Optional)
+                  </button>
+                )}
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={windshieldEnabledRoi}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setWindshieldEnabledRoi(next);
+                    if (!next) setActiveRoiTarget('plate');
+                  }}
+                />
+                Enable Windshield ROI &amp; Tracking (Off by default)
+              </label>
             </div>
 
             <div
@@ -1484,7 +1539,7 @@ export default function CamerasPage({ serviceStatus }) {
               className="relative aspect-video bg-slate-950 rounded-xl overflow-hidden border border-slate-700 cursor-crosshair select-none"
             >
               <img
-                src={buildMediaUrl(`/api/cameras/${roiCam.id}/snapshot`)}
+                src={buildMediaUrl(`/api/cameras/${roiCam.id}/snapshot?live=1`)}
                 alt="ROI calibration snapshot"
                 draggable={false}
                 className="w-full h-full object-fill pointer-events-none"
@@ -1502,19 +1557,21 @@ export default function CamerasPage({ serviceStatus }) {
                   PLATE ROI
                 </span>
               </div>
-              <div
-                style={{
-                  left: `${windRoi.x * 100}%`,
-                  top: `${windRoi.y * 100}%`,
-                  width: `${windRoi.w * 100}%`,
-                  height: `${windRoi.h * 100}%`,
-                }}
-                className="absolute border-2 border-amber-400 bg-amber-500/15 pointer-events-none"
-              >
-                <span className="bg-amber-400 text-slate-950 text-[10px] font-bold px-1.5 py-0.5">
-                  WINDSHIELD ROI
-                </span>
-              </div>
+              {windshieldEnabledRoi && (
+                <div
+                  style={{
+                    left: `${windRoi.x * 100}%`,
+                    top: `${windRoi.y * 100}%`,
+                    width: `${windRoi.w * 100}%`,
+                    height: `${windRoi.h * 100}%`,
+                  }}
+                  className="absolute border-2 border-amber-400 bg-amber-500/15 pointer-events-none"
+                >
+                  <span className="bg-amber-400 text-slate-950 text-[10px] font-bold px-1.5 py-0.5">
+                    WINDSHIELD ROI (OPTIONAL)
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="flex justify-end gap-2">

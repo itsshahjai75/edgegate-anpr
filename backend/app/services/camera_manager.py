@@ -6,6 +6,8 @@ import gc
 import json
 import logging
 import os
+import re
+import socket
 import threading
 import time
 from collections import deque
@@ -19,7 +21,7 @@ import numpy as np
 
 os.environ.setdefault(
     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|reorder_queue_size;0|max_delay;0",
+    "rtsp_transport;tcp|stimeout;5000000|rw_timeout;5000000|fflags;nobuffer|flags;low_delay|reorder_queue_size;0|max_delay;0",
 )
 
 from app.config import BASE_DIR
@@ -76,6 +78,100 @@ def resolve_capture_source(source_url: str) -> tuple[str | int, bool]:
             p = candidate_root if candidate_root.exists() else candidate_backend
         return str(p), True
     return _sanitize_stream_url(url), False
+
+
+def _is_network_tcp_reachable(url: str, timeout: float = 1.2) -> bool:
+    """Fast TCP reachability pre-check so offline RTSP/HTTP cameras fail in <1.2s instead of 30s FFmpeg wait."""
+    try:
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        if not host:
+            return True
+        port = parsed.port or (554 if parsed.scheme.lower() in ("rtsp", "rtsps") else 80)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            return s.connect_ex((host, int(port))) == 0
+    except Exception:
+        return True
+
+
+def open_video_capture(source: str | int, is_file: bool = False) -> cv2.VideoCapture:
+    """Open OpenCV VideoCapture with fast TCP pre-check and real MSEC open/read timeouts."""
+    is_network = (
+        not is_file
+        and not isinstance(source, int)
+        and str(source).lower().startswith(("rtsp://", "rtsps://", "http://", "https://"))
+    )
+    if is_network and not _is_network_tcp_reachable(str(source), timeout=1.2):
+        return cv2.VideoCapture()
+
+    timeout_props: list[int] = []
+    open_prop = getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", None) or getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSECS", None)
+    read_prop = getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC", None) or getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSECS", None)
+    if open_prop is not None:
+        timeout_props.extend([open_prop, 4500])
+    if read_prop is not None:
+        timeout_props.extend([read_prop, 4500])
+
+    cap = None
+    if is_network and timeout_props:
+        try:
+            cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG, timeout_props)
+        except Exception:
+            cap = None
+    if cap is None:
+        cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG) if is_network else cv2.VideoCapture(source)
+        for p_id, p_val in (
+            (open_prop, 4500),
+            (read_prop, 4500),
+        ):
+            if p_id is not None:
+                try:
+                    cap.set(p_id, p_val)
+                except Exception:
+                    pass
+    try:
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    except Exception:
+        pass
+    return cap
+
+
+def derive_stream_candidates(source_url: str, stream_mode: str = "AUTO_BEST") -> list[str]:
+    """Return ordered RTSP/source URL candidates according to stream_mode (AUTO_BEST, MAIN_STREAM, SUB_STREAM).
+
+    Allows upgrading to Main Stream when Sub-Stream is blurry, while gracefully falling back to
+    Sub-Stream if Main Stream is unavailable or held exclusively by another vendor's server.
+    """
+    raw = source_url.strip()
+    mode = (stream_mode or "AUTO_BEST").strip().upper()
+    lower = raw.lower()
+    if not lower.startswith(("rtsp://", "rtsps://")):
+        return [raw]
+
+    main_url: Optional[str] = None
+    sub_url: Optional[str] = None
+
+    # Dahua / CP Plus: subtype=0 (Main) / subtype=1 (Sub)
+    if re.search(r"subtype=\d+", raw, flags=re.IGNORECASE):
+        main_url = re.sub(r"subtype=\d+", "subtype=0", raw, flags=re.IGNORECASE)
+        sub_url = re.sub(r"subtype=\d+", "subtype=1", raw, flags=re.IGNORECASE)
+    # Hikvision: Streaming/Channels/<ch>01 (Main) / <ch>02 (Sub)
+    elif re.search(r"(Streaming/Channels/\d+)0[12]", raw, flags=re.IGNORECASE):
+        main_url = re.sub(r"(Streaming/Channels/\d+)0[12]", r"\g<1>01", raw, flags=re.IGNORECASE)
+        sub_url = re.sub(r"(Streaming/Channels/\d+)0[12]", r"\g<1>02", raw, flags=re.IGNORECASE)
+
+    if not main_url or not sub_url or main_url == sub_url:
+        return [raw]
+
+    if mode == "MAIN_STREAM":
+        return [main_url, sub_url]
+    if mode == "SUB_STREAM":
+        return [sub_url, main_url]
+    # AUTO_BEST: prefer Main Stream for sharp day/night OCR; fall back to Sub-Stream if busy/unavailable
+    return [main_url, sub_url]
 
 
 class CameraWorker:
@@ -145,6 +241,18 @@ class CameraWorker:
         self._scan_executor.shutdown(wait=False, cancel_futures=True)
         self._clear_buffers()
         self._set_status("PAUSED")
+
+    def _reset_scan_executor(self) -> None:
+        """Replace a wedged scan executor without permanently disabling the camera."""
+        try:
+            self._scan_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        self._scan_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix=f"cam-scan-{self.camera_id}"
+        )
+        self._scan_busy.clear()
+        self._scan_busy_since = 0.0
 
     def _compute_connectivity(self) -> tuple[str, bool]:
         if self._status in ("OFFLINE", "RECONNECTING", "ERROR"):
@@ -300,9 +408,9 @@ class CameraWorker:
 
         # Downscale live preview only (keeps full-res frames for ANPR & 3-angle evidence snapshots)
         fh, fw = frame.shape[:2]
-        if fw > 960:
-            scale = 960.0 / float(fw)
-            frame = cv2.resize(frame, (960, max(1, int(fh * scale))), interpolation=cv2.INTER_AREA)
+        if fw > 800:
+            scale = 800.0 / float(fw)
+            frame = cv2.resize(frame, (800, max(1, int(fh * scale))), interpolation=cv2.INTER_AREA)
 
         if overlay and camera is not None:
             frame = draw_roi_overlay(frame, camera)
@@ -323,240 +431,268 @@ class CameraWorker:
         return jpg_bytes
 
     def _run_loop(self) -> None:
+        active_candidate_idx = 0
         while not self._stop_event.is_set():
-            if not is_service_enabled():
-                self._clear_buffers()
-                self._set_status("SERVICE_PAUSED")
-                self._stop_event.wait(1.0)
-                continue
-
-            with SessionLocal() as db:
-                cam = db.query(Camera).filter(Camera.id == self.camera_id).first()
-
-            if cam is None or not cam.is_active:
-                self._clear_buffers()
-                self._set_status("PAUSED")
-                self._stop_event.wait(1.0)
-                continue
-
-            source, is_file = resolve_capture_source(cam.source_url)
-            self._source_url = cam.source_url
-            if is_file and not Path(str(source)).exists():
-                self._set_status("OFFLINE", f"Video file not found: {source}")
-                self._stop_event.wait(3.0)
-                continue
-
-            cap = (
-                cv2.VideoCapture(source, cv2.CAP_FFMPEG)
-                if (not is_file and not isinstance(source, int) and str(source).lower().startswith(("rtsp://", "rtsps://", "http://", "https://")))
-                else cv2.VideoCapture(source)
-            )
-            if not cap.isOpened():
-                self._consecutive_fail_count += 1
-                backoff_secs = min(30.0, 2.0 * (2 ** min(4, self._consecutive_fail_count - 1)))
-                self._set_status(
-                    "RECONNECTING",
-                    f"Unable to open source (retry in {int(backoff_secs)}s — prevents camera account lockout)",
-                )
-                cap.release()
-                self._stop_event.wait(backoff_secs)
-                continue
-
-            self._consecutive_fail_count = 0
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            for prop_name, prop_val in (
-                ("CAP_PROP_OPEN_TIMEOUT_MSECS", 5000),
-                ("CAP_PROP_READ_TIMEOUT_MSECS", 5000),
-            ):
-                prop = getattr(cv2, prop_name, None)
-                if prop is not None:
-                    cap.set(prop, prop_val)
-            self._set_status("ONLINE")
-            frame_count = 0
-            loop_ticks = 0
-            fps_window_start = time.monotonic()
-            last_ai_check = 0.0
-            last_db_refresh = 0.0
-            last_store_mono = 0.0
-            plate_roi = json.loads(cam.plate_roi_json)
-            windshield_roi = json.loads(cam.windshield_roi_json)
-
             try:
-                while not self._stop_event.is_set():
-                    if not is_service_enabled():
-                        self._set_status("SERVICE_PAUSED")
-                        break
+                if not is_service_enabled():
+                    self._clear_buffers()
+                    self._set_status("SERVICE_PAUSED")
+                    self._stop_event.wait(1.0)
+                    continue
 
-                    now = time.monotonic()
-                    in_active_burst = now < self._active_burst_until
-                    min_frame_interval = 0.075 if in_active_burst else 0.18
+                with SessionLocal() as db:
+                    cam = db.query(Camera).filter(Camera.id == self.camera_id).first()
 
-                    # Drain buffer cheaply with grab() during idle frames without decoding heavy full-res H264 bitmaps
-                    if (now - last_store_mono) < min_frame_interval:
-                        if not is_file:
-                            cap.grab()
-                            self._stop_event.wait(0.015)
+                if cam is None or not cam.is_active:
+                    self._clear_buffers()
+                    self._set_status("PAUSED")
+                    self._stop_event.wait(1.0)
+                    continue
+
+                stream_mode = getattr(cam, "stream_mode", None) or "AUTO_BEST"
+                candidates = derive_stream_candidates(cam.source_url, stream_mode)
+                if active_candidate_idx >= len(candidates):
+                    active_candidate_idx = 0
+                chosen_url = candidates[active_candidate_idx]
+                source, is_file = resolve_capture_source(chosen_url)
+                self._source_url = cam.source_url
+                if is_file and not Path(str(source)).exists():
+                    self._set_status("OFFLINE", f"Video file not found: {source}")
+                    self._stop_event.wait(3.0)
+                    continue
+
+                cap = open_video_capture(source, is_file=is_file)
+                if not cap.isOpened():
+                    cap.release()
+                    # If primary stream (e.g. Main Stream) is busy/rejected by vendor NVR, try next stream candidate
+                    if len(candidates) > 1 and active_candidate_idx + 1 < len(candidates):
+                        active_candidate_idx += 1
+                        trace_logger.log(
+                            "CAMERA",
+                            f"Cam#{self.camera_id} primary stream unavailable; switching cleanly to fallback sub-stream",
+                            level="WARN",
+                        )
+                        self._stop_event.wait(0.5)
                         continue
-
-                    ok, frame = cap.read()
-                    if not ok or frame is None:
-                        if is_file:
-                            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                            self._stop_event.wait(0.05)
-                            continue
-                        self._consecutive_fail_count += 1
-                        self._set_status("RECONNECTING", "Stream read failed; backing off safely")
-                        break
-
-                    loop_ticks += 1
-                    last_store_mono = now
-                    max_w = 1280 if in_active_burst else 960
-
-                    h, w = frame.shape[:2]
-                    self._resolution = f"{w}x{h}"
-                    if w > max_w:
-                        scale_cap = float(max_w) / float(w)
-                        frame = cv2.resize(
-                            frame,
-                            (max_w, max(1, int(h * scale_cap))),
-                            interpolation=cv2.INTER_AREA,
-                        )
-                    frame_count += 1
-                    elapsed = now - fps_window_start
-                    if elapsed >= 1.0:
-                        self._fps = frame_count / elapsed
-                        frame_count = 0
-                        fps_window_start = now
-
-                    with self._frame_lock:
-                        self._latest_frame = frame
-                        self._frame_seq += 1
-                        # Only retain multi-frame ring buffer during active vehicle motion; keep zero ring RAM when idle
-                        if in_active_burst:
-                            if now - self._last_ring_mono >= 0.12:
-                                self._frame_ring.append((now, frame))
-                                self._last_ring_mono = now
-                        elif self._frame_ring:
-                            self._frame_ring.clear()
-                        self._last_frame_at = iso_utc_now()
-                        self._last_frame_mono = now
-
-                    if loop_ticks % 300 == 0:
-                        gc.collect()
-
-                    if now - last_db_refresh >= 1.5:
-                        last_db_refresh = now
-                        with SessionLocal() as db:
-                            fresh_cam = db.query(Camera).filter(Camera.id == self.camera_id).first()
-                            if fresh_cam is not None:
-                                from app.models import Company
-
-                                self._has_company_logos = (
-                                    db.query(Company.id).filter(Company.is_active.is_(True)).first()
-                                    is not None
-                                )
-                        if fresh_cam is None or not fresh_cam.is_active:
-                            break
-                        if fresh_cam.source_url != cam.source_url:
-                            break
-                        cam = fresh_cam
-                        plate_roi = json.loads(cam.plate_roi_json)
-                        windshield_roi = json.loads(cam.windshield_roi_json)
-
-                    poll_interval = (
-                        0.12
-                        if (getattr(cam, "speed_profile", "HIGH_SPEED_25KMH") == "HIGH_SPEED_25KMH")
-                        else 0.25
+                    active_candidate_idx = 0
+                    self._consecutive_fail_count += 1
+                    backoff_secs = min(30.0, 2.0 * (2 ** min(4, self._consecutive_fail_count - 1)))
+                    self._set_status(
+                        "RECONNECTING",
+                        f"Unable to open source (retry in {int(backoff_secs)}s — prevents camera account lockout)",
                     )
-                    if now - last_ai_check >= poll_interval:
-                        last_ai_check = now
-                        # Deadlock watchdog: if a scan worker gets stuck > 40s, log, release & auto-pause safely
-                        if self._scan_busy.is_set() and self._scan_busy_since and (now - self._scan_busy_since) > 40.0:
-                            trace_logger.log(
-                                "DEADLOCK_GUARD",
-                                f"Cam#{cam.id} ({cam.name}) scan worker exceeded 40s; clearing lock and auto-pausing to prevent deadlock.",
-                                level="ERROR",
-                            )
-                            try:
-                                with SessionLocal() as db:
-                                    from app.models import AuditLog
+                    self._stop_event.wait(backoff_secs)
+                    continue
 
-                                    db_cam = db.query(Camera).filter(Camera.id == cam.id).first()
-                                    if db_cam:
-                                        db_cam.is_active = False
-                                    db.add(
-                                        AuditLog(
-                                            username="SYSTEM",
-                                            action="DEADLOCK_AUTO_PAUSE",
-                                            camera_id=cam.id,
-                                            details=f"Camera '{cam.name}' scan lock exceeded 40s and was auto-paused.",
-                                        )
-                                    )
-                                    db.commit()
-                            except Exception:
-                                pass
-                            self._scan_busy.clear()
-                            self._scan_busy_since = 0.0
-                            self._set_status("PAUSED", "Auto-paused after scan deadlock guard (>40s)")
+                self._consecutive_fail_count = 0
+                self._set_status("ONLINE")
+                frame_count = 0
+                loop_ticks = 0
+                fps_window_start = time.monotonic()
+                last_ai_check = 0.0
+                last_db_refresh = 0.0
+                last_store_mono = 0.0
+                plate_roi = json.loads(cam.plate_roi_json)
+                windshield_roi = json.loads(cam.windshield_roi_json)
+                low_res_upgrade_tried = False
+
+                try:
+                    while not self._stop_event.is_set():
+                        if not is_service_enabled():
+                            self._set_status("SERVICE_PAUSED")
                             break
 
-                        motion, _ = self._motion_detector.has_motion(
-                            cam.id,
-                            frame,
-                            plate_roi,
-                            windshield_roi,
-                            include_windshield=self._has_company_logos,
-                        )
-                        if motion and not self._scan_busy.is_set():
-                            self._active_burst_until = now + 3.5
-                            self._scan_busy.set()
-                            self._scan_busy_since = now
-                            self._scan_executor.submit(
-                                self._run_async_scan, frame.copy(), cam, now
+                        now = time.monotonic()
+                        in_active_burst = now < self._active_burst_until
+                        min_frame_interval = 0.075 if in_active_burst else 0.18
+
+                        # Drain buffer cheaply with grab() during idle frames without decoding heavy full-res H264 bitmaps
+                        if (now - last_store_mono) < min_frame_interval:
+                            if not is_file:
+                                grabbed = cap.grab()
+                                if not grabbed:
+                                    self._consecutive_fail_count += 1
+                                    self._set_status("RECONNECTING", "Stream grab stalled; backing off safely")
+                                    break
+                                self._stop_event.wait(0.015)
+                            continue
+
+                        ok, frame = cap.read()
+                        if not ok or frame is None:
+                            if is_file:
+                                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                                self._stop_event.wait(0.05)
+                                continue
+                            self._consecutive_fail_count += 1
+                            if len(candidates) > 1 and self._consecutive_fail_count >= 2:
+                                active_candidate_idx = (active_candidate_idx + 1) % len(candidates)
+                            self._set_status("RECONNECTING", "Stream read failed; backing off safely")
+                            break
+
+                        loop_ticks += 1
+                        last_store_mono = now
+
+                        h, w = frame.shape[:2]
+                        self._resolution = f"{w}x{h}"
+
+                        # If AUTO_BEST is currently on a tiny low-res sub-stream (<960px), try Main Stream once cleanly
+                        if (
+                            stream_mode == "AUTO_BEST"
+                            and not low_res_upgrade_tried
+                            and len(candidates) > 1
+                            and active_candidate_idx != 0
+                            and w < 960
+                            and loop_ticks >= 3
+                        ):
+                            low_res_upgrade_tried = True
+                            active_candidate_idx = 0
+                            trace_logger.log(
+                                "CAMERA",
+                                f"Cam#{self.camera_id} sub-stream resolution {w}x{h} too low; upgrading single stream to Main Stream",
                             )
+                            break
 
-                        # Optional hardware IR-remote / limit-switch sensor polling (rising edge)
-                        if now - self._last_sensor_poll >= 1.0:
-                            self._last_sensor_poll = now
-                            try:
-                                b_cfg = json.loads(cam.barrier_config_json or "{}")
-                                sensor_url = str(b_cfg.get("reverse_sensor_url") or "").strip()
-                                if sensor_url:
-                                    import httpx
+                        # Preserve full HD clarity (cap only >1920px 4K feeds to keep RAM smooth)
+                        if w > 1920:
+                            scale_cap = 1920.0 / float(w)
+                            frame = cv2.resize(
+                                frame,
+                                (1920, max(1, int(h * scale_cap))),
+                                interpolation=cv2.INTER_AREA,
+                            )
+                        frame_count += 1
+                        elapsed = now - fps_window_start
+                        if elapsed >= 1.0:
+                            self._fps = frame_count / elapsed
+                            frame_count = 0
+                            fps_window_start = now
 
-                                    resp = httpx.get(sensor_url, timeout=0.6)
-                                    txt = resp.text.strip().lower()
-                                    is_open = txt in ("1", "true", "open", "on") or ('"open":true' in txt.replace(" ", ""))
-                                    if is_open and not self._last_sensor_open and not self._scan_busy.is_set():
-                                        from app.services.barrier_controller import barrier_controller
+                        with self._frame_lock:
+                            self._latest_frame = frame
+                            self._frame_seq += 1
+                            # Only retain multi-frame ring buffer during active vehicle motion; keep zero ring RAM when idle
+                            if in_active_burst:
+                                if now - self._last_ring_mono >= 0.12:
+                                    self._frame_ring.append((now, frame))
+                                    self._last_ring_mono = now
+                            elif self._frame_ring:
+                                self._frame_ring.clear()
+                            self._last_frame_at = iso_utc_now()
+                            self._last_frame_mono = now
 
-                                        cur_b = barrier_controller.get_state(cam.id)
-                                        if cur_b.get("status") == "CLOSED":
-                                            self._scan_busy.set()
-                                            self._scan_executor.submit(
-                                                self._run_reverse_sensor_scan, frame.copy(), cam, now
-                                            )
-                                    self._last_sensor_open = is_open
-                            except Exception:
-                                pass
+                        if loop_ticks % 300 == 0:
+                            gc.collect()
 
-                    if is_file:
-                        self._stop_event.wait(0.04)
-            finally:
-                cap.release()
+                        if now - last_db_refresh >= 1.5:
+                            last_db_refresh = now
+                            with SessionLocal() as db:
+                                fresh_cam = db.query(Camera).filter(Camera.id == self.camera_id).first()
+                                if fresh_cam is not None:
+                                    from app.models import Company
+
+                                    self._has_company_logos = (
+                                        db.query(Company.id).filter(Company.is_active.is_(True)).first()
+                                        is not None
+                                    )
+                            if fresh_cam is None or not fresh_cam.is_active:
+                                break
+                            if (
+                                fresh_cam.source_url != cam.source_url
+                                or (getattr(fresh_cam, "stream_mode", "AUTO_BEST") != stream_mode)
+                            ):
+                                active_candidate_idx = 0
+                                break
+                            cam = fresh_cam
+                            plate_roi = json.loads(cam.plate_roi_json)
+                            windshield_roi = json.loads(cam.windshield_roi_json)
+
+                        poll_interval = (
+                            0.12
+                            if (getattr(cam, "speed_profile", "HIGH_SPEED_25KMH") == "HIGH_SPEED_25KMH")
+                            else 0.25
+                        )
+                        if now - last_ai_check >= poll_interval:
+                            last_ai_check = now
+                            # Deadlock watchdog: if a scan worker exceeds 30s, reset executor & keep camera running (never auto-disable)
+                            if self._scan_busy.is_set() and self._scan_busy_since and (now - self._scan_busy_since) > 30.0:
+                                trace_logger.log(
+                                    "DEADLOCK_GUARD",
+                                    f"Cam#{cam.id} ({cam.name}) scan worker exceeded 30s; resetting scan executor cleanly.",
+                                    level="WARN",
+                                )
+                                self._reset_scan_executor()
+
+                            windshield_active = bool(
+                                getattr(cam, "windshield_enabled", False) and self._has_company_logos
+                            )
+                            motion, _ = self._motion_detector.has_motion(
+                                cam.id,
+                                frame,
+                                plate_roi,
+                                windshield_roi,
+                                include_windshield=windshield_active,
+                            )
+                            if motion and not self._scan_busy.is_set():
+                                self._active_burst_until = now + 3.5
+                                self._scan_busy.set()
+                                self._scan_busy_since = now
+                                self._scan_executor.submit(
+                                    self._run_async_scan, frame.copy(), cam, now
+                                )
+
+                            # Optional hardware IR-remote / limit-switch sensor polling (only when barrier_driver != NONE)
+                            if (
+                                str(cam.barrier_driver or "NONE").strip().upper() != "NONE"
+                                and (now - self._last_sensor_poll >= 1.0)
+                            ):
+                                self._last_sensor_poll = now
+                                try:
+                                    b_cfg = json.loads(cam.barrier_config_json or "{}")
+                                    sensor_url = str(b_cfg.get("reverse_sensor_url") or "").strip()
+                                    if sensor_url:
+                                        import httpx
+
+                                        resp = httpx.get(sensor_url, timeout=0.5)
+                                        txt = resp.text.strip().lower()
+                                        is_open = txt in ("1", "true", "open", "on") or ('"open":true' in txt.replace(" ", ""))
+                                        if is_open and not self._last_sensor_open and not self._scan_busy.is_set():
+                                            from app.services.barrier_controller import barrier_controller
+
+                                            cur_b = barrier_controller.get_state(cam.id)
+                                            if cur_b.get("status") == "CLOSED":
+                                                self._scan_busy.set()
+                                                self._scan_busy_since = now
+                                                self._scan_executor.submit(
+                                                    self._run_reverse_sensor_scan, frame.copy(), cam, now
+                                                )
+                                        self._last_sensor_open = is_open
+                                except Exception:
+                                    pass
+
+                        if is_file:
+                            self._stop_event.wait(0.04)
+                finally:
+                    cap.release()
+            except Exception as exc:
+                trace_logger.log(
+                    "CAMERA_ERROR",
+                    f"Cam#{self.camera_id} loop recovered from unexpected error: {exc}",
+                    level="WARN",
+                )
+                self._set_status("RECONNECTING", f"Recovered from error: {exc}")
 
             if not self._stop_event.is_set():
                 self._stop_event.wait(1.5)
 
 
 def draw_roi_overlay(frame: np.ndarray, camera: Camera) -> np.ndarray:
-    """Draw labeled plate_roi and windshield_roi rectangles on a frame copy."""
+    """Draw labeled plate_roi (and optional windshield_roi when enabled) on a frame copy."""
     out = frame.copy()
     h, w = out.shape[:2]
-    for label, raw_json, color in (
-        ("PLATE ROI", camera.plate_roi_json, (0, 220, 120)),
-        ("WINDSHIELD ROI", camera.windshield_roi_json, (255, 180, 0)),
-    ):
+    targets = [("PLATE ROI", camera.plate_roi_json, (0, 220, 120))]
+    if bool(getattr(camera, "windshield_enabled", False)):
+        targets.append(("WINDSHIELD ROI", camera.windshield_roi_json, (255, 180, 0)))
+    for label, raw_json, color in targets:
         roi = json.loads(raw_json)
         x1 = int(float(roi.get("x", 0.0)) * w)
         y1 = int(float(roi.get("y", 0.0)) * h)
@@ -688,18 +824,28 @@ class CameraManager:
                     avg_resp_val = w_st.get("avg_response_ms", 0.0)
                     avg_acc_val = w_st.get("avg_accuracy", 0.0)
                 else:
-                    probe = self.test_source_connection(cam.source_url)
-                    status_val = "ONLINE" if probe.get("reachable") else "OFFLINE"
-                    fps_val = probe.get("fps", 0.0)
-                    res_val = (
-                        f"{probe.get('width')}x{probe.get('height')}"
-                        if probe.get("reachable")
-                        else ""
-                    )
-                    err_val = probe.get("error")
-                    frame_at = checked_at if probe.get("reachable") else None
-                    connectivity_val = "GOOD" if probe.get("reachable") else "OFFLINE"
-                    issue_val = not bool(probe.get("reachable"))
+                    if trigger == "MANUAL_CHECK":
+                        probe = self.test_source_connection(cam.source_url)
+                        status_val = "ONLINE" if probe.get("reachable") else "OFFLINE"
+                        fps_val = probe.get("fps", 0.0)
+                        res_val = (
+                            f"{probe.get('width')}x{probe.get('height')}"
+                            if probe.get("reachable")
+                            else ""
+                        )
+                        err_val = probe.get("error")
+                        frame_at = checked_at if probe.get("reachable") else None
+                        connectivity_val = "GOOD" if probe.get("reachable") else "OFFLINE"
+                        issue_val = not bool(probe.get("reachable"))
+                    else:
+                        # Passive scheduled check: never open competing RTSP sessions
+                        status_val = "CONNECTING"
+                        fps_val = 0.0
+                        res_val = ""
+                        err_val = None
+                        frame_at = None
+                        connectivity_val = "GOOD"
+                        issue_val = False
                     avg_resp_val = 0.0
                     avg_acc_val = 0.0
 
@@ -874,19 +1020,7 @@ class CameraManager:
                 "source_url": source_url,
                 "error": f"File not found: {source}",
             }
-        use_ffmpeg = (
-            not is_file
-            and not isinstance(source, int)
-            and str(source).lower().startswith(("rtsp://", "rtsps://", "http://", "https://"))
-        )
-        cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG) if use_ffmpeg else cv2.VideoCapture(source)
-        for prop_name, prop_val in (
-            ("CAP_PROP_OPEN_TIMEOUT_MSECS", 5000),
-            ("CAP_PROP_READ_TIMEOUT_MSECS", 5000),
-        ):
-            prop = getattr(cv2, prop_name, None)
-            if prop is not None:
-                cap.set(prop, prop_val)
+        cap = open_video_capture(source, is_file=is_file)
         try:
             if not cap.isOpened():
                 return {

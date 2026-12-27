@@ -16,6 +16,7 @@ from app.security import get_current_user
 from app.services.auto_discovery import auto_discover_all
 from app.services.barrier_controller import DEFAULT_NON_CLASH_COM_PORT
 from app.services.camera_manager import camera_manager
+from app.services.maintenance_scheduler import maintenance_scheduler
 from app.services.plate_recognizer import plate_recognizer
 from app.services.retention_manager import retention_manager
 from app.services.service_control import (
@@ -88,8 +89,19 @@ def get_system_network_info() -> dict:
             camera_manager.get_check_interval_seconds() / 60, 1
         ),
         "last_camera_check_at": camera_manager.get_last_check_run_at(),
+        "maintenance": maintenance_scheduler.get_status(),
         **svc,
     }
+
+
+@router.post("/api/system/restart")
+def trigger_fresh_restart(current_user: User = Depends(get_current_user)) -> dict:
+    """Clear caches and perform a fresh service restart immediately."""
+    return maintenance_scheduler.perform_fresh_restart(
+        reason="MANUAL_ADMIN_RESTART",
+        actor_username=current_user.username,
+        actor_user_id=current_user.id,
+    )
 
 
 @router.get("/api/system/service", dependencies=[Depends(get_current_user)])

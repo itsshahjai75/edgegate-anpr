@@ -43,6 +43,51 @@ export function clearAuthSession() {
   localStorage.removeItem(USER_KEY);
 }
 
+/**
+ * Parse backend UTC ISO timestamp reliably into a local Date object.
+ * Ensures ISO strings lacking trailing 'Z' or '+00:00' are treated as UTC (not local).
+ */
+export function parseUtcDate(ts) {
+  if (!ts) return new Date(NaN);
+  if (ts instanceof Date) return ts;
+  let s = String(ts).trim();
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(s) && !/(Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    s = `${s.replace(' ', 'T')}Z`;
+  }
+  return new Date(s);
+}
+
+/**
+ * Clear browser Cache Storage, sessionStorage, and cookies for a fresh reload while preserving auth/server URL.
+ */
+export async function clearBrowserCachesAndCookies() {
+  try {
+    sessionStorage.clear();
+  } catch {
+    // ignore
+  }
+  try {
+    if (document.cookie) {
+      document.cookie.split(';').forEach((c) => {
+        const name = c.split('=')[0].trim();
+        if (name) {
+          document.cookie = `${name}=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/`;
+        }
+      });
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof caches !== 'undefined' && caches.keys) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export function buildMediaUrl(path) {
   if (!path) return '';
   const base = getSavedServerUrl();

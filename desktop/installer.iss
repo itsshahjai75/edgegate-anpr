@@ -2,7 +2,7 @@
 [Setup]
 AppId={{8E4C7A92-5F14-4C93-9B2D-EDGEGATEANPR1}
 AppName=EdgeGate ANPR & Boom Barrier
-AppVersion=2.1.5
+AppVersion=2.1.6
 AppPublisher=EdgeGate Security Systems
 UninstallDisplayName=EdgeGate ANPR & Boom Barrier
 UninstallDisplayIcon={app}\EdgeGateANPR.exe
@@ -34,7 +34,9 @@ Name: "{autodesktop}\EdgeGate ANPR"; Filename: "{app}\EdgeGateANPR.exe"; Tasks: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "EdgeGateANPR"; ValueData: """{app}\EdgeGateANPR.exe"" --headless-server --no-prompt"; Flags: uninsdeletevalue; Tasks: startupicon
 
 [Run]
-Filename: "{app}\EdgeGateANPR.exe"; Parameters: "--install-windows --no-prompt"; Flags: runhidden waituntilterminated
+Filename: "taskkill"; Parameters: "/F /IM EdgeGateANPR.exe"; Flags: runhidden waituntilterminated
+Filename: "taskkill"; Parameters: "/F /IM cloudflared.exe"; Flags: runhidden waituntilterminated
+Filename: "{app}\EdgeGateANPR.exe"; Parameters: "--install-windows"; Flags: runhidden waituntilterminated
 Filename: "{app}\EdgeGateANPR.exe"; Description: "Launch EdgeGate ANPR Setup & Dashboard"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]

@@ -321,6 +321,7 @@ def normalize_barrier_driver(value: Optional[str]) -> Optional[str]:
 
 CameraTypeLiteral = Literal["ENTRY", "EXIT"]
 SpeedProfileLiteral = Literal["HIGH_SPEED_25KMH", "STANDARD"]
+StreamModeLiteral = Literal["AUTO_BEST", "MAIN_STREAM", "SUB_STREAM"]
 
 
 class CameraBase(BaseModel):
@@ -329,6 +330,8 @@ class CameraBase(BaseModel):
     gate_name: str = Field(default="Main Gate", min_length=1, max_length=120)
     camera_type: CameraTypeLiteral = "ENTRY"
     speed_profile: SpeedProfileLiteral = "HIGH_SPEED_25KMH"
+    stream_mode: StreamModeLiteral = "AUTO_BEST"
+    windshield_enabled: bool = False
     is_active: bool = True
     plate_roi: ROIBox = Field(
         default_factory=lambda: ROIBox(x=0.1, y=0.5, w=0.8, h=0.4)
@@ -375,6 +378,8 @@ class CameraUpdate(BaseModel):
     gate_name: Optional[str] = Field(default=None, min_length=1, max_length=120)
     camera_type: Optional[CameraTypeLiteral] = None
     speed_profile: Optional[SpeedProfileLiteral] = None
+    stream_mode: Optional[StreamModeLiteral] = None
+    windshield_enabled: Optional[bool] = None
     is_active: Optional[bool] = None
     plate_roi: Optional[ROIBox] = None
     windshield_roi: Optional[ROIBox] = None
@@ -410,6 +415,8 @@ class CameraOut(BaseModel):
     gate_name: str
     camera_type: str = "ENTRY"
     speed_profile: str = "HIGH_SPEED_25KMH"
+    stream_mode: str = "AUTO_BEST"
+    windshield_enabled: bool = False
     is_active: bool
     plate_roi: ROIBox
     windshield_roi: ROIBox
@@ -430,6 +437,8 @@ class CameraOut(BaseModel):
             gate_name=cam.gate_name,
             camera_type=getattr(cam, "camera_type", None) or "ENTRY",
             speed_profile=getattr(cam, "speed_profile", None) or "HIGH_SPEED_25KMH",
+            stream_mode=getattr(cam, "stream_mode", None) or "AUTO_BEST",
+            windshield_enabled=bool(getattr(cam, "windshield_enabled", False)),
             is_active=cam.is_active,
             plate_roi=ROIBox(**json.loads(cam.plate_roi_json)),
             windshield_roi=ROIBox(**json.loads(cam.windshield_roi_json)),
@@ -464,10 +473,20 @@ class SystemSettingsOut(BaseModel):
     reverse_logging_enabled: bool = True
     vehicle_only_mode: bool = True
     retention_days: int = 30
+    auto_restart_hours: int = 1
     webhook_url: str = ""
     fcm_enabled: bool = False
     http_relay_url: str = ""
     usb_relay_port: str = ""
+
+    @field_validator("auto_restart_hours", mode="before")
+    @classmethod
+    def _clean_restart_hours(cls, v: Any) -> int:
+        try:
+            iv = int(v)
+        except Exception:
+            return 1
+        return iv if iv in (0, 1, 3, 6, 9, 12) else 1
 
     @field_validator("barrier_mode", mode="before")
     @classmethod
@@ -489,6 +508,7 @@ class SystemSettingsUpdate(BaseModel):
     reverse_logging_enabled: Optional[bool] = None
     vehicle_only_mode: Optional[bool] = None
     retention_days: Optional[int] = Field(default=None, ge=1, le=365)
+    auto_restart_hours: Optional[Literal[0, 1, 3, 6, 9, 12]] = None
     webhook_url: Optional[str] = None
     fcm_enabled: Optional[bool] = None
     http_relay_url: Optional[str] = None

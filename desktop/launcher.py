@@ -31,7 +31,7 @@ from typing import Optional
 DEFAULT_PORT = 18472
 APP_DISPLAY_NAME = "EdgeGate ANPR & Boom Barrier"
 APP_PUBLISHER = "EdgeGate Security Systems"
-APP_VERSION = "2.1.5"
+APP_VERSION = "2.1.6"
 WIN_UNINSTALL_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\EdgeGateANPR"
 WIN_RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 WIN_TASK_NAME = "EdgeGateANPR24x7"
@@ -412,41 +412,84 @@ def write_server_info_files(app_data: Path, port: int, lan_ip: str, note: str) -
         pass
 
 
+def _stop_existing_edgegate_processes() -> None:
+    """Stop other EdgeGateANPR processes cleanly so upgrades reuse the exact same port."""
+    current_pid = os.getpid()
+    if platform.system() == "Windows":
+        try:
+            ps_kill = (
+                f"Get-Process -Name 'EdgeGateANPR' -ErrorAction SilentlyContinue | "
+                f"Where-Object {{ $_.Id -ne {current_pid} }} | Stop-Process -Force"
+            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_kill],
+                capture_output=True,
+                creationflags=0x08000000,
+                check=False,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            import psutil  # type: ignore
+
+            for proc in psutil.process_iter(["pid", "name"]):
+                if proc.info["pid"] != current_pid and "edgegate" in str(proc.info.get("name") or "").lower():
+                    proc.terminate()
+        except Exception:
+            pass
+
+
+def _wait_for_port_free(port: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if is_port_free(port):
+            return True
+        time.sleep(0.25)
+    return is_port_free(port)
+
+
 def _prompt_port_windows(
     conflicted_port: int,
     owner: str,
-    suggested_port: int,
     lan_ip: str,
-) -> int:
-    """Show a native Windows InputBox so non-coders can note or customize the assigned port."""
-    prompt_text = (
-        f"Port {conflicted_port} is already used by {owner}.\\n\\n"
-        f"EdgeGate ANPR will assign free port {suggested_port} to this system.\\n"
-        f"Please note your Gate Server URL for the Android app:\\n"
-        f"http://{lan_ip}:{suggested_port}\\n\\n"
-        f"Click OK to use {suggested_port}, or type a custom free port (1024-49151):"
-    )
-    ps_script = (
-        "Add-Type -AssemblyName Microsoft.VisualBasic; "
-        f"$res = [Microsoft.VisualBasic.Interaction]::InputBox('{prompt_text}', "
-        "'EdgeGate ANPR - Port Conflict Check', "
-        f"'{suggested_port}'); "
-        "Write-Output $res"
-    )
-    try:
-        out = subprocess.check_output(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
-            text=True,
-            timeout=120,
-            creationflags=0x08000000,
-        ).strip()
+) -> Optional[int]:
+    """Ask Admin to explicitly type a custom free port when another app holds EdgeGate's port (no auto-increment)."""
+    msg_extra = ""
+    while True:
+        prompt_text = (
+            f"Port {conflicted_port} is already used by another program: {owner}.\\n\\n"
+            f"EdgeGate will NOT auto-assign an incremental port.\\n"
+            f"Please type the exact free port number (1024-65535) you want to assign to EdgeGate\\n"
+            f"(Your URL will be http://{lan_ip}:<PORT>):"
+            f"{msg_extra}"
+        )
+        ps_script = (
+            "Add-Type -AssemblyName Microsoft.VisualBasic; "
+            f"$res = [Microsoft.VisualBasic.Interaction]::InputBox('{prompt_text}', "
+            "'EdgeGate ANPR - Assign Port Manually', ''); "
+            "Write-Output $res"
+        )
+        try:
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+                text=True,
+                timeout=180,
+                creationflags=0x08000000,
+            ).strip()
+        except Exception:
+            return None
+        if not out:
+            return None
         if out.isdigit():
             chosen = int(out)
-            if 1024 <= chosen <= 49151 and is_port_free(chosen):
-                return chosen
-    except Exception:
-        pass
-    return suggested_port
+            if 1024 <= chosen <= 65535:
+                if is_port_free(chosen):
+                    return chosen
+                other_owner = identify_port_owner(chosen)
+                msg_extra = f"\\n\\n[!] Port {chosen} is also busy ({other_owner}). Please enter another port."
+                continue
+        msg_extra = f"\\n\\n[!] '{out}' is not a valid port number (1024-65535)."
 
 
 def _show_install_notice_windows(port: int, lan_ip: str, note: str) -> None:
@@ -481,8 +524,9 @@ def resolve_and_assign_port(
     requested_port: Optional[int] = None,
     interactive: bool = True,
     install_check: bool = False,
+    reclaim_edgegate_port: bool = False,
 ) -> tuple[int, bool, str]:
-    """Pre-check port availability, resolve conflicts with user notice, and persist choice.
+    """Reuse existing EdgeGate port (default 18472); if used by another app, ask Admin to type a port.
 
     Returns (assigned_port, already_running_edgegate, note).
     """
@@ -494,11 +538,24 @@ def resolve_and_assign_port(
     lan_ip = get_lan_ip()
 
     if is_edgegate_running_on_port(preferred):
-        note = f"EdgeGate ANPR is already active on port {preferred}."
+        if reclaim_edgegate_port:
+            _stop_existing_edgegate_processes()
+            if _wait_for_port_free(preferred, timeout=5.0):
+                note = f"Reclaimed and reused existing EdgeGate port {preferred}."
+                if int(cfg.get("port", 0)) != preferred:
+                    cfg["port"] = preferred
+                    cfg["port_note"] = note
+                    save_desktop_config(app_data, cfg)
+                write_server_info_files(app_data, preferred, lan_ip, note)
+                if install_check and interactive and platform.system() == "Windows":
+                    _show_install_notice_windows(preferred, lan_ip, note)
+                return preferred, False, note
+        note = f"EdgeGate ANPR is already active on port {preferred} (reusing)."
         write_server_info_files(app_data, preferred, lan_ip, note)
         return preferred, True, note
 
-    if is_port_free(preferred):
+    # Wait briefly in case an old EdgeGate instance was just stopped during upgrade (TIME_WAIT release)
+    if _wait_for_port_free(preferred, timeout=2.5):
         note = f"Pre-check OK: Port {preferred} is free and assigned to EdgeGate ANPR."
         if int(cfg.get("port", 0)) != preferred:
             cfg["port"] = preferred
@@ -510,14 +567,40 @@ def resolve_and_assign_port(
         return preferred, False, note
 
     owner = identify_port_owner(preferred)
-    suggested = find_next_free_port(preferred + 1)
-    chosen = suggested
+    if "edgegate" in owner.lower():
+        _stop_existing_edgegate_processes()
+        if _wait_for_port_free(preferred, timeout=5.0):
+            note = f"Stopped old EdgeGate instance and reused port {preferred}."
+            cfg["port"] = preferred
+            cfg["port_note"] = note
+            save_desktop_config(app_data, cfg)
+            write_server_info_files(app_data, preferred, lan_ip, note)
+            return preferred, False, note
+
+    # Port is genuinely held by ANOTHER application: require Admin to explicitly type a port (no incremental jump)
+    chosen: Optional[int] = None
     if interactive and platform.system() == "Windows":
-        chosen = _prompt_port_windows(preferred, owner, suggested, lan_ip)
+        chosen = _prompt_port_windows(preferred, owner, lan_ip)
+    elif interactive:
+        try:
+            raw_in = input(
+                f"Port {preferred} is used by {owner}. Type a free port (1024-65535) for EdgeGate: "
+            ).strip()
+            if raw_in.isdigit() and 1024 <= int(raw_in) <= 65535 and is_port_free(int(raw_in)):
+                chosen = int(raw_in)
+        except Exception:
+            chosen = None
+
+    if chosen is None:
+        raise RuntimeError(
+            f"Port {preferred} is occupied by {owner}. "
+            "No incremental port was auto-assigned; please free port "
+            f"{preferred} or configure a custom port explicitly."
+        )
 
     note = (
-        f"Port {preferred} was already used by {owner}; "
-        f"reassigned EdgeGate ANPR to free port {chosen}."
+        f"Port {preferred} was used by {owner}; "
+        f"Admin assigned dedicated port {chosen} to EdgeGate ANPR."
     )
     cfg["port"] = chosen
     cfg["port_note"] = note
@@ -617,6 +700,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="Start server without opening a GUI window (for 24x7 background service).",
     )
     parser.add_argument(
+        "--server-worker",
+        action="store_true",
+        help="Internal supervised uvicorn worker process (supports scheduled fresh OS restarts).",
+    )
+    parser.add_argument(
         "--install-windows",
         action="store_true",
         help="Register EdgeGate ANPR in Windows Settings (Apps & Features) and 24x7 startup.",
@@ -681,6 +769,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     if args.install_windows:
+        _stop_existing_edgegate_processes()
         exe_path = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else Path(__file__).resolve()
         register_windows_installed_app(exe_path, resolve_exe_dir())
         port, _, port_note = resolve_and_assign_port(
@@ -688,18 +777,25 @@ def main(argv: Optional[list[str]] = None) -> int:
             requested_port=args.port,
             interactive=not args.no_prompt,
             install_check=True,
+            reclaim_edgegate_port=True,
         )
         print(f"REGISTERED_APP=True\nASSIGNED_PORT={port}\nPORT_NOTE={port_note}")
         return 0
 
     caffeinate_proc = enable_24x7_keep_awake()
 
-    port, already_running, port_note = resolve_and_assign_port(
-        app_data,
-        requested_port=args.port,
-        interactive=not args.no_prompt,
-        install_check=args.install_check,
-    )
+    if args.server_worker:
+        port = args.port or int(os.getenv("ANPR_PORT", str(load_desktop_config(app_data).get("port", DEFAULT_PORT))))
+        already_running = False
+        port_note = f"Supervised EdgeGate worker starting on port {port}."
+    else:
+        port, already_running, port_note = resolve_and_assign_port(
+            app_data,
+            requested_port=args.port,
+            interactive=not args.no_prompt,
+            install_check=args.install_check,
+            reclaim_edgegate_port=args.install_check,
+        )
 
     os.environ["ANPR_PORT"] = str(port)
     os.environ.setdefault("ANPR_DATA_DIR", str(data_dir))
@@ -751,12 +847,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     local_url = f"http://127.0.0.1:{port}"
-    server = None
-    if not already_running:
+    if args.server_worker:
         import uvicorn
         from app.main import app
         from app.services.trace_logger import trace_logger
 
+        os.environ["ANPR_SUPERVISED"] = "1"
         trace_logger.log("LAUNCHER", port_note)
         config = uvicorn.Config(
             app,
@@ -767,19 +863,62 @@ def main(argv: Optional[list[str]] = None) -> int:
             log_config=None,
         )
         server = uvicorn.Server(config)
-        thread = threading.Thread(target=server.run, name="edgegate-uvicorn", daemon=True)
-        thread.start()
-        wait_until_ready(f"{local_url}/health", timeout=30.0)
+        server.run()
+        if caffeinate_proc is not None:
+            try:
+                caffeinate_proc.terminate()
+            except Exception:
+                pass
+        return 0
+
+    supervisor_stop = threading.Event()
+    worker_proc_holder: dict[str, Optional[subprocess.Popen]] = {"proc": None}
+
+    def _spawn_worker_process() -> subprocess.Popen:
+        worker_env = os.environ.copy()
+        worker_env["ANPR_SUPERVISED"] = "1"
+        worker_env["ANPR_PORT"] = str(port)
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--server-worker", "--port", str(port), "--no-prompt"]
+        else:
+            cmd = [sys.executable, str(Path(__file__).resolve()), "--server-worker", "--port", str(port), "--no-prompt"]
+        cflags = 0x08000000 if platform.system() == "Windows" else 0
+        return subprocess.Popen(cmd, env=worker_env, creationflags=cflags)
+
+    def _supervisor_loop() -> None:
+        while not supervisor_stop.is_set():
+            proc = _spawn_worker_process()
+            worker_proc_holder["proc"] = proc
+            rc = proc.wait()
+            if supervisor_stop.is_set():
+                break
+            # Restart cleanly on scheduled fresh restart (exit code 42) or unexpected crash
+            time.sleep(0.8 if rc == 42 else 2.0)
+            _wait_for_port_free(port, timeout=4.0)
+
+    if not already_running:
+        sup_thread = threading.Thread(target=_supervisor_loop, name="edgegate-supervisor", daemon=True)
+        sup_thread.start()
+        wait_until_ready(f"{local_url}/health", timeout=35.0)
 
     if not args.headless_server:
         open_app_window(local_url)
 
-    if server is not None:
-        try:
-            while not server.should_exit:
-                time.sleep(1.0)
-        except KeyboardInterrupt:
-            server.should_exit = True
+    if not already_running:
+        if args.headless_server:
+            try:
+                while not supervisor_stop.is_set():
+                    time.sleep(1.0)
+            except KeyboardInterrupt:
+                pass
+        supervisor_stop.set()
+        proc = worker_proc_holder.get("proc")
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=4.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
     if caffeinate_proc is not None:
         try:
             caffeinate_proc.terminate()

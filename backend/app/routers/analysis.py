@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import io
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
@@ -25,14 +25,17 @@ router = APIRouter(prefix="/api/analysis", tags=["Analysis & Reports"])
 
 
 def _parse_date(val: Optional[str], end_of_day: bool = False) -> Optional[datetime]:
+    """Parse UI local date/datetime string into naive UTC datetime for SQLite ScanLog comparison."""
     if not val:
         return None
     raw = val.strip()
     try:
-        dt = datetime.fromisoformat(raw.replace("Z", ""))
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            return dt.astimezone(timezone.utc).replace(tzinfo=None)
         if len(raw) <= 10 and end_of_day:
             dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
-        return dt
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
     except ValueError:
         return None
 
@@ -155,13 +158,14 @@ def _apply_analysis_filters(
     order_clauses = sort_map.get(sort, sort_map["recent"])
     rows = query.order_by(*order_clauses).limit(2000).all()
 
-    # Optional time-of-day filter (HH:MM)
+    # Optional time-of-day filter (HH:MM in local server/gate time)
     if time_from or time_to:
         tf = (time_from or "00:00").strip()
         tt = (time_to or "23:59").strip()
         filtered: list[ScanLog] = []
         for r in rows:
-            hhmm = r.timestamp.strftime("%H:%M")
+            local_dt = r.timestamp.replace(tzinfo=timezone.utc).astimezone()
+            hhmm = local_dt.strftime("%H:%M")
             if tf <= hhmm <= tt:
                 filtered.append(r)
         return filtered
@@ -382,7 +386,7 @@ def export_analysis_excel(
 
     headers = [
         "Scan ID",
-        "Timestamp (UTC)",
+        "Timestamp (Local)",
         "Log Tag",
         "Plate Number",
         "Vehicle Type",
@@ -410,10 +414,11 @@ def export_analysis_excel(
     for r in rows:
         ser = serialize_scan_row(r)
         reason = ser.get("barrier_error") or ser.get("status_reason") or ""
+        local_ts = r.timestamp.replace(tzinfo=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
         ws.append(
             [
                 r.id,
-                r.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+                local_ts,
                 compute_log_tag(r),
                 r.detected_text or "UNREADABLE",
                 getattr(r, "vehicle_type", None) or "Unknown",
@@ -507,7 +512,7 @@ def export_analysis_pdf(
     pdf.cell(
         0,
         5,
-        f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')} | Filters: {filter_desc}".encode(
+        f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')} | Filters: {filter_desc}".encode(
             "latin-1", errors="replace"
         ).decode("latin-1"),
         ln=True,
@@ -548,9 +553,10 @@ def export_analysis_pdf(
     pdf.set_text_color(20, 20, 20)
     pdf.set_font("Helvetica", "", 7.2)
     for r in rows[:400]:
+        local_ts = r.timestamp.replace(tzinfo=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
         vals = [
             str(r.id),
-            r.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+            local_ts,
             compute_log_tag(r)[:15],
             (r.detected_text or "-")[:12],
             (getattr(r, "vehicle_type", None) or "Unknown")[:10],

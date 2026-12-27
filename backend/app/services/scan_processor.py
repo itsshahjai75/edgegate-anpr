@@ -105,6 +105,14 @@ class ScanProcessor:
                 for k in [k for k in self._gate_plate_cooldowns if k[0] == g_key]:
                     self._gate_plate_cooldowns.pop(k, None)
 
+    def clear_caches(self) -> None:
+        """Clear all in-memory scan cooldown & signature caches during scheduled fresh restarts."""
+        with self._lock:
+            self._plate_cooldowns.clear()
+            self._frame_cooldowns.clear()
+            self._empty_cooldowns.clear()
+            self._gate_plate_cooldowns.clear()
+
     def _mark_cooldown(
         self,
         camera_id: int,
@@ -131,7 +139,7 @@ class ScanProcessor:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         filename = f"cam{camera_id}_{stamp}_{tag}_{uuid.uuid4().hex[:6]}.jpg"
         dest = SNAPSHOTS_DIR / filename
-        cv2.imwrite(str(dest), frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+        cv2.imwrite(str(dest), frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         return filename
 
     @staticmethod
@@ -451,12 +459,17 @@ class ScanProcessor:
         windshield_roi = json.loads(camera.windshield_roi_json)
         barrier_cfg = json.loads(camera.barrier_config_json or "{}")
 
+        windshield_enabled = bool(getattr(camera, "windshield_enabled", False))
         plate_crop_region = crop_normalized_roi(frame_bgr, plate_roi) if apply_rois else frame_bgr
-        windshield_crop = crop_normalized_roi(frame_bgr, windshield_roi) if apply_rois else frame_bgr
+        windshield_crop = (
+            crop_normalized_roi(frame_bgr, windshield_roi)
+            if (apply_rois and windshield_enabled)
+            else frame_bgr
+        )
 
         with SessionLocal() as db:
             vehicle_only_mode = self._load_vehicle_only_mode(db)
-            company_templates = self._load_company_templates(db)
+            company_templates = self._load_company_templates(db) if windshield_enabled else []
 
             # Fast pre-OCR vehicle & plate gate on live motion triggers: skips walking humans & empty/far motion in <15ms
             if (
@@ -540,10 +553,11 @@ class ScanProcessor:
             auto_open_thr, guard_confirm_thr = self._load_gate_thresholds(db)
             low_accuracy_action, global_hold_seconds = self._load_gate_behavior(db)
 
-            # 2. 5-Angle Company Logo Matcher (skipped if plate already qualifies for auto-open)
+            # 2. 5-Angle Company Logo Matcher (optional; disabled by default unless windshield_enabled=True)
             t_logo0 = time.perf_counter()
             if (
-                (plate_res.detected and plate_res.plate_text in plate_map and plate_res.confidence >= auto_open_thr)
+                not windshield_enabled
+                or (plate_res.detected and plate_res.plate_text in plate_map and plate_res.confidence >= auto_open_thr)
                 or not company_templates
             ):
                 from app.services.logo_matcher import LogoMatchResult

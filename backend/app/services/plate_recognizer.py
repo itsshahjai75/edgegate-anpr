@@ -63,6 +63,17 @@ class PlateRecognizer:
         self._yolo_input_name: Optional[str] = None
         self._load_optional_yolo()
 
+    def _reset_ocr_executor(self) -> None:
+        """Abandon a hung OCR worker thread cleanly and spawn a fresh executor."""
+        try:
+            self._ocr_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        self._ocr = None
+        self._ocr_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="paddle-ocr"
+        )
+
     @property
     def is_ready(self) -> bool:
         return self._ocr is not None
@@ -166,16 +177,20 @@ class PlateRecognizer:
 
     @staticmethod
     def _detect_plate_boxes_cv(image_bgr: np.ndarray) -> list[list[int]]:
-        """Fast morphological plate candidate proposal (downscaled for 20-25km/h low latency)."""
+        """Fast morphological plate candidate proposal (preserves detail up to 960px for night/distant plates)."""
         h, w = image_bgr.shape[:2]
         scale = 1.0
         work = image_bgr
-        if w > 640:
-            scale = 640.0 / float(w)
-            work = cv2.resize(image_bgr, (640, max(1, int(h * scale))), interpolation=cv2.INTER_LINEAR)
+        if w > 960:
+            scale = 960.0 / float(w)
+            work = cv2.resize(image_bgr, (960, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
 
         wh, ww = work.shape[:2]
         gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
+        # Boost low-light contrast subtly for candidate proposal at night
+        if float(np.mean(gray)) < 85.0:
+            clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+            gray = clahe.apply(gray)
         blur = cv2.GaussianBlur(gray, (5, 5), 0)
         edges = cv2.Canny(blur, 50, 160)
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (13, 4))
@@ -206,28 +221,61 @@ class PlateRecognizer:
         return [b for _, b in boxes[:2]]
 
     @staticmethod
+    def _enhance_for_night_and_blur(crop_bgr: np.ndarray, *, force_night: bool = False) -> np.ndarray:
+        """Apply fast LAB-CLAHE, adaptive gamma, and unsharp masking for dark/night or blurry plates."""
+        if crop_bgr is None or crop_bgr.size == 0:
+            return crop_bgr
+        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+        mean_luma = float(np.mean(gray))
+        lap_var = float(cv2.Laplacian(gray, cv2.CV_32F).var())
+        out = crop_bgr
+
+        if force_night or mean_luma < 105.0 or mean_luma > 215.0:
+            # Gamma lift for dark night plates without blowing out bright IR headlights
+            if mean_luma < 85.0:
+                gamma = 0.65
+                table = np.array([((i / 255.0) ** gamma) * 255 for i in range(256)], dtype=np.uint8)
+                # Use <1.0 exponent to brighten dark pixels: val^(0.65)
+                out = cv2.LUT(out, table)
+            lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
+            l_ch, a_ch, b_ch = cv2.split(lab)
+            clahe = cv2.createCLAHE(clipLimit=2.6, tileGridSize=(8, 8))
+            l_eq = clahe.apply(l_ch)
+            out = cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
+        if force_night or lap_var < 160.0:
+            blurred = cv2.GaussianBlur(out, (0, 0), 1.4)
+            out = cv2.addWeighted(out, 1.50, blurred, -0.50, 0)
+        return out
+
+    @staticmethod
     def _prepare_ocr_crop_with_meta(crop_bgr: np.ndarray) -> tuple[np.ndarray, float, int]:
         """Normalize crop resolution and return (prepared_bgr, total_scale, pad_px)."""
         h, w = crop_bgr.shape[:2]
         total_scale = 1.0
-        if w > 640:
-            scale = 640.0 / float(w)
+        if w > 960:
+            scale = 960.0 / float(w)
             crop_bgr = cv2.resize(
                 crop_bgr,
-                (640, max(1, int(h * scale))),
+                (960, max(1, int(h * scale))),
                 interpolation=cv2.INTER_AREA,
             )
             total_scale *= scale
             h, w = crop_bgr.shape[:2]
-        if h < 64 or w < 220:
-            scale = max(64.0 / max(1, h), 220.0 / max(1, w), 1.5)
-            scale = min(scale, 3.0)
+        if h < 72 or w < 260:
+            scale = max(72.0 / max(1, h), 260.0 / max(1, w), 1.5)
+            scale = min(scale, 3.2)
             crop_bgr = cv2.resize(
                 crop_bgr,
                 (int(w * scale), int(h * scale)),
                 interpolation=cv2.INTER_CUBIC,
             )
             total_scale *= scale
+        # Gentle de-blur sharpening on soft CCTV crops before OCR
+        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+        if float(cv2.Laplacian(gray, cv2.CV_32F).var()) < 130.0:
+            blur = cv2.GaussianBlur(crop_bgr, (0, 0), 1.2)
+            crop_bgr = cv2.addWeighted(crop_bgr, 1.38, blur, -0.38, 0)
         pad_px = 12
         prepared = cv2.copyMakeBorder(
             crop_bgr, pad_px, pad_px, pad_px, pad_px, cv2.BORDER_CONSTANT, value=(255, 255, 255)
@@ -245,10 +293,11 @@ class PlateRecognizer:
         prepared, scale, pad = self._prepare_ocr_crop_with_meta(crop_bgr)
         try:
             results = self._ocr_executor.submit(self._predict_on_worker, prepared).result(
-                timeout=30
+                timeout=20
             )
         except Exception as exc:
             logger.warning("PaddleOCR worker timeout/error recovered cleanly: %s", exc or type(exc).__name__)
+            self._reset_ocr_executor()
             return []
         lines: list[tuple[str, float, Optional[list[int]]]] = []
         if not results:
@@ -337,6 +386,15 @@ class PlateRecognizer:
 
         for box, crop in candidate_regions:
             ocr_lines = self._run_paddle_ocr(crop)
+            # If raw pass found nothing or low confidence, run night/blur enhanced pass
+            max_raw_score = max((float(s) for _, s, _ in ocr_lines), default=0.0)
+            if not ocr_lines or max_raw_score < 0.72:
+                enhanced_crop = self._enhance_for_night_and_blur(crop, force_night=not ocr_lines)
+                enhanced_lines = self._run_paddle_ocr(enhanced_crop)
+                if enhanced_lines:
+                    max_enh_score = max((float(s) for _, s, _ in enhanced_lines), default=0.0)
+                    if not ocr_lines or max_enh_score > max_raw_score:
+                        ocr_lines = enhanced_lines
             if not ocr_lines:
                 continue
 

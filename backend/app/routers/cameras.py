@@ -50,6 +50,8 @@ def create_camera(
         gate_name=payload.gate_name.strip(),
         camera_type=payload.camera_type,
         speed_profile=payload.speed_profile,
+        stream_mode=payload.stream_mode,
+        windshield_enabled=payload.windshield_enabled,
         is_active=payload.is_active,
         plate_roi_json=payload.plate_roi.model_dump_json(),
         windshield_roi_json=payload.windshield_roi.model_dump_json(),

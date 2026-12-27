@@ -18,6 +18,15 @@ def iso_utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def to_iso_utc(dt: Optional[datetime]) -> Optional[str]:
+    """Ensure naive UTC SQLite datetimes always serialize with explicit +00:00 timezone."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat()
+    return dt.astimezone(timezone.utc).isoformat()
+
+
 class WebSocketHub:
     """Manages active WebSocket clients and broadcasts events from async or worker threads."""
 

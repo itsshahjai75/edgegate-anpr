@@ -66,6 +66,8 @@ def ensure_schema_migrations() -> None:
         "cameras": [
             ("camera_type", "VARCHAR(16) NOT NULL DEFAULT 'ENTRY'"),
             ("speed_profile", "VARCHAR(32) NOT NULL DEFAULT 'HIGH_SPEED_25KMH'"),
+            ("stream_mode", "VARCHAR(24) NOT NULL DEFAULT 'AUTO_BEST'"),
+            ("windshield_enabled", "BOOLEAN NOT NULL DEFAULT 0"),
         ],
         "scan_logs": [
             ("camera_type", "VARCHAR(16) NOT NULL DEFAULT 'ENTRY'"),

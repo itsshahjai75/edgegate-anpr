@@ -14,8 +14,61 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import Camera
 from app.security import get_current_user, get_current_user_media
-from app.services.camera_manager import camera_manager, draw_roi_overlay
+from app.services.camera_manager import (
+    camera_manager,
+    derive_stream_candidates,
+    draw_roi_overlay,
+    open_video_capture,
+    resolve_capture_source,
+)
 from app.services.service_control import is_service_enabled
+
+
+def _grab_single_preview_jpeg(
+    source_url: str,
+    *,
+    overlay: bool = False,
+    camera: Optional[Camera] = None,
+    max_width: int = 800,
+    badge_text: Optional[str] = None,
+    stream_mode: str = "AUTO_BEST",
+) -> Optional[bytes]:
+    """Grab a single JPEG frame off the asyncio event loop (supports Main/Sub fallback)."""
+    for candidate_url in derive_stream_candidates(source_url, stream_mode):
+        src, is_file = resolve_capture_source(candidate_url)
+        cap = open_video_capture(src, is_file=is_file)
+        try:
+            if not cap.isOpened():
+                continue
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            fh, fw = frame.shape[:2]
+            if fw > max_width:
+                scale = float(max_width) / float(fw)
+                frame = cv2.resize(
+                    frame, (max_width, max(1, int(fh * scale))), interpolation=cv2.INTER_AREA
+                )
+            if overlay and camera is not None:
+                frame = draw_roi_overlay(frame, camera)
+            if badge_text:
+                cv2.rectangle(frame, (8, 8), (310, 32), (15, 23, 42), -1)
+                cv2.putText(
+                    frame,
+                    badge_text,
+                    (14, 25),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5,
+                    (251, 191, 36),
+                    1,
+                    cv2.LINE_AA,
+                )
+            enc_ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+            if enc_ok:
+                return buf.tobytes()
+        finally:
+            cap.release()
+    return None
 
 
 router = APIRouter(prefix="/api/cameras", tags=["Camera Stream Proxy"])
@@ -81,9 +134,7 @@ async def preview_source_snapshot(
     source_url: str = Query(..., min_length=3),
     _user=Depends(get_current_user_media),
 ) -> Response:
-    """Single-frame snapshot preview for camera modal (reuses running worker if present; zero continuous stream load)."""
-    from app.services.camera_manager import resolve_capture_source
-
+    """Single-frame snapshot preview for camera modal (reuses running worker if present; zero event-loop blocking)."""
     clean_url = source_url.strip()
     with SessionLocal_safe() as sdb:
         matched = sdb.query(Camera.id).filter(Camera.source_url == clean_url).first()
@@ -98,35 +149,13 @@ async def preview_source_snapshot(
                         headers={"Cache-Control": "no-store", "X-Frame-Seq": str(w._frame_seq)},
                     )
 
-    src, is_file = resolve_capture_source(clean_url)
-    use_ffmpeg = isinstance(src, str) and (
-        src.lower().startswith(("rtsp://", "rtsps://", "http://", "https://")) or is_file
-    )
-    cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG) if use_ffmpeg else cv2.VideoCapture(src)
-    for prop_name, prop_val in (
-        ("CAP_PROP_OPEN_TIMEOUT_MSECS", 4000),
-        ("CAP_PROP_READ_TIMEOUT_MSECS", 4000),
-    ):
-        prop = getattr(cv2, prop_name, None)
-        if prop is not None:
-            cap.set(prop, prop_val)
-    try:
-        if cap.isOpened():
-            ok, frame = cap.read()
-            if ok and frame is not None:
-                fh, fw = frame.shape[:2]
-                if fw > 720:
-                    scale = 720.0 / float(fw)
-                    frame = cv2.resize(frame, (720, max(1, int(fh * scale))), interpolation=cv2.INTER_AREA)
-                enc_ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
-                if enc_ok:
-                    return Response(
-                        content=buf.tobytes(),
-                        media_type="image/jpeg",
-                        headers={"Cache-Control": "no-store"},
-                    )
-    finally:
-        cap.release()
+    jpg = await asyncio.to_thread(_grab_single_preview_jpeg, clean_url, max_width=720)
+    if jpg is not None:
+        return Response(
+            content=jpg,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
 
     placeholder = _offline_placeholder_jpeg("Camera Offline - Check IP / Password / Channel", (248, 113, 113))
     return Response(content=placeholder, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
@@ -178,16 +207,9 @@ async def preview_source_mjpeg(
 
                 if cap is None:
                     src, is_file = resolve_capture_source(source_url)
-                    use_ffmpeg = isinstance(src, str) and (
-                        src.lower().startswith(("rtsp://", "rtsps://", "http://", "https://"))
-                        or is_file
-                    )
-                    cap = (
-                        cv2.VideoCapture(src, cv2.CAP_FFMPEG)
-                        if use_ffmpeg
-                        else cv2.VideoCapture(src)
-                    )
+                    cap = await asyncio.to_thread(open_video_capture, src, is_file)
                     if not cap.isOpened():
+                        await asyncio.to_thread(cap.release)
                         yield (
                             b"--frame\r\nContent-Type: image/jpeg\r\n"
                             + f"Content-Length: {len(offline_jpg)}\r\n\r\n".encode("ascii")
@@ -195,9 +217,8 @@ async def preview_source_mjpeg(
                             + b"\r\n"
                         )
                         return
-                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-                ok, frame = cap.read()
+                ok, frame = await asyncio.to_thread(cap.read)
                 if not ok or frame is None:
                     if is_file:
                         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -232,7 +253,7 @@ async def preview_source_mjpeg(
                 await asyncio.sleep(0.20)
         finally:
             if cap is not None:
-                cap.release()
+                await asyncio.to_thread(cap.release)
 
     return StreamingResponse(
         gen(),
@@ -260,23 +281,41 @@ def test_camera_connection(camera_id: int, db: Session = Depends(get_db)) -> dic
 async def get_camera_snapshot(
     camera_id: int,
     overlay: bool = Query(default=False),
+    live: bool = Query(default=False),
     _user=Depends(get_current_user_media),
     db: Session = Depends(get_db),
 ) -> Response:
-    """Return latest cached JPEG frame from the active camera worker (zero extra RTSP sessions)."""
+    """Return latest cached JPEG frame from the active camera worker, or live preview even when scan/API is paused."""
     cam = db.query(Camera).filter(Camera.id == camera_id).first()
     if not cam:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found")
 
-    if not is_service_enabled():
-        return Response(
-            content=_offline_placeholder_jpeg(f"{cam.name}: SERVICE PAUSED", accent=(251, 191, 36)),
-            media_type="image/jpeg",
-            headers={"Cache-Control": "no-store"},
+    svc_enabled = is_service_enabled()
+    if not svc_enabled or not cam.is_active:
+        # Keep live preview working when user explicitly clicks Watch Live or manual Snap (even if AI/API is disabled)
+        if live:
+            badge = "PREVIEW ONLY (SERVICE PAUSED)" if not svc_enabled else "PREVIEW ONLY (SCAN PAUSED)"
+            jpg = await asyncio.to_thread(
+                _grab_single_preview_jpeg,
+                cam.source_url,
+                overlay=overlay,
+                camera=cam,
+                badge_text=badge,
+                stream_mode=getattr(cam, "stream_mode", "AUTO_BEST") or "AUTO_BEST",
+            )
+            if jpg is not None:
+                return Response(
+                    content=jpg,
+                    media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store"},
+                )
+        label = (
+            f"{cam.name}: SCAN PAUSED (Click Watch Live)"
+            if svc_enabled
+            else f"{cam.name}: SERVICE PAUSED (Click Watch Live)"
         )
-    if not cam.is_active:
         return Response(
-            content=_offline_placeholder_jpeg(f"{cam.name}: PAUSED BY ADMIN", accent=(56, 189, 248)),
+            content=_offline_placeholder_jpeg(label, accent=(56, 189, 248) if svc_enabled else (251, 191, 36)),
             media_type="image/jpeg",
             headers={"Cache-Control": "no-store"},
         )
@@ -292,23 +331,17 @@ async def get_camera_snapshot(
                 break
 
     if jpg is None:
-        from app.services.camera_manager import resolve_capture_source
-
         src, is_file = resolve_capture_source(cam.source_url)
         # Only fall back to single-shot open for local files/webcams; never open extra competing RTSP TCP sessions
         is_rtsp = isinstance(src, str) and src.lower().startswith(("rtsp://", "rtsps://"))
         if not is_rtsp:
-            cap = cv2.VideoCapture(src)
-            try:
-                ok, frame = cap.read()
-                if ok and frame is not None:
-                    if overlay:
-                        frame = draw_roi_overlay(frame, cam)
-                    enc_ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                    if enc_ok:
-                        jpg = buf.tobytes()
-            finally:
-                cap.release()
+            jpg = await asyncio.to_thread(
+                _grab_single_preview_jpeg,
+                cam.source_url,
+                overlay=overlay,
+                camera=cam,
+                stream_mode=getattr(cam, "stream_mode", "AUTO_BEST") or "AUTO_BEST",
+            )
 
     if jpg is None:
         jpg = _offline_placeholder_jpeg(f"{cam.name}: CONNECTING...")
@@ -361,17 +394,13 @@ async def stream_camera_mjpeg(
         name=cam.name,
         source_url=cam.source_url,
         gate_name=cam.gate_name,
+        stream_mode=getattr(cam, "stream_mode", "AUTO_BEST") or "AUTO_BEST",
+        windshield_enabled=bool(getattr(cam, "windshield_enabled", False)),
         is_active=cam.is_active,
         plate_roi_json=cam.plate_roi_json,
         windshield_roi_json=cam.windshield_roi_json,
     )
     connecting_placeholder = _offline_placeholder_jpeg(f"{cam.name}: CONNECTING...")
-    paused_placeholder = _offline_placeholder_jpeg(
-        f"{cam.name}: PAUSED BY ADMIN", accent=(56, 189, 248)
-    )
-    service_paused_placeholder = _offline_placeholder_jpeg(
-        f"{cam.name}: SERVICE PAUSED", accent=(251, 191, 36)
-    )
 
     async def mjpeg_generator():
         sent = 0
@@ -380,18 +409,19 @@ async def stream_camera_mjpeg(
         last_chunk: Optional[bytes] = None
         last_live_jpg: Optional[bytes] = None
         miss_ticks = 0
-        while True:
-            if not is_service_enabled():
-                chunk = service_paused_placeholder
-            else:
-                # Poll DB camera status once every ~2s instead of 15x/s per open viewer
+        preview_cap = None
+        try:
+            while True:
+                svc_on = is_service_enabled()
                 if loop_count % 12 == 0:
                     with SessionLocal_safe() as sdb:
                         fresh = sdb.query(Camera.is_active).filter(Camera.id == camera_id).first()
                     cached_active = bool(fresh[0]) if fresh is not None else False
-                if not cached_active:
-                    chunk = paused_placeholder
-                else:
+
+                if svc_on and cached_active:
+                    if preview_cap is not None:
+                        await asyncio.to_thread(preview_cap.release)
+                        preview_cap = None
                     worker = camera_manager.ensure_worker(camera_id)
                     jpg = (
                         worker.get_latest_jpeg(overlay=overlay, camera=cam_snapshot)
@@ -404,27 +434,57 @@ async def stream_camera_mjpeg(
                         chunk = jpg
                     else:
                         miss_ticks += 1
-                        # Hold previous live frame briefly during RTSP micro-jitter so UI never flickers
                         chunk = (
                             last_live_jpg
                             if (last_live_jpg is not None and miss_ticks < 20)
                             else connecting_placeholder
                         )
-            loop_count += 1
-            # Only push new JPEG bytes when the frame actually changed (eliminates 15fps browser repaint flicker)
-            if chunk != last_chunk or loop_count % 20 == 1:
-                last_chunk = chunk
-                yield (
-                    b"--frame\r\n"
-                    b"Content-Type: image/jpeg\r\n"
-                    + f"Content-Length: {len(chunk)}\r\n\r\n".encode("ascii")
-                    + chunk
-                    + b"\r\n"
-                )
-                sent += 1
-                if max_frames and sent >= max_frames:
-                    break
-            await asyncio.sleep(0.16 if is_service_enabled() else 0.6)
+                else:
+                    # Preview-only stream when AI scan or Service API is paused (zero AI / zero barrier triggers)
+                    if preview_cap is None:
+                        for cand in derive_stream_candidates(cam_snapshot.source_url, cam_snapshot.stream_mode):
+                            src, is_file = resolve_capture_source(cand)
+                            c = await asyncio.to_thread(open_video_capture, src, is_file)
+                            if c.isOpened():
+                                preview_cap = c
+                                break
+                            await asyncio.to_thread(c.release)
+                    if preview_cap is not None:
+                        ok, frm = await asyncio.to_thread(preview_cap.read)
+                        if ok and frm is not None:
+                            fh, fw = frm.shape[:2]
+                            if fw > 800:
+                                sc = 800.0 / float(fw)
+                                frm = cv2.resize(frm, (800, max(1, int(fh * sc))), interpolation=cv2.INTER_AREA)
+                            if overlay:
+                                frm = draw_roi_overlay(frm, cam_snapshot)
+                            enc_ok, buf = cv2.imencode(".jpg", frm, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                            chunk = buf.tobytes() if enc_ok else (last_live_jpg or connecting_placeholder)
+                            last_live_jpg = chunk
+                        else:
+                            await asyncio.to_thread(preview_cap.release)
+                            preview_cap = None
+                            chunk = last_live_jpg or connecting_placeholder
+                    else:
+                        chunk = last_live_jpg or connecting_placeholder
+
+                loop_count += 1
+                if chunk != last_chunk or loop_count % 20 == 1:
+                    last_chunk = chunk
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        + f"Content-Length: {len(chunk)}\r\n\r\n".encode("ascii")
+                        + chunk
+                        + b"\r\n"
+                    )
+                    sent += 1
+                    if max_frames and sent >= max_frames:
+                        break
+                await asyncio.sleep(0.16 if (svc_on and cached_active) else 0.22)
+        finally:
+            if preview_cap is not None:
+                await asyncio.to_thread(preview_cap.release)
 
     return StreamingResponse(
         mjpeg_generator(),

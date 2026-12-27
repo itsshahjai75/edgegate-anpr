@@ -26,13 +26,30 @@ export ANPR_PORT="${ANPR_PORT:-18472}"
 export PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
 export PADDLE_PDX_CACHE_HOME="$BACKEND_DIR/models/.paddlex"
 export FLAGS_use_mkldnn=0
+export ANPR_SUPERVISED=1
 
-ASSIGNED_PORT="$("$BACKEND_DIR/.venv/bin/python" -c "import socket,sys; p=int(sys.argv[1]); s=socket.socket(); print(p if s.connect_ex(('127.0.0.1',p))!=0 else p+1)" "$ANPR_PORT")"
-if [ "$ASSIGNED_PORT" != "$ANPR_PORT" ]; then
-  echo "[WARN] Port $ANPR_PORT is in use; reassigning EdgeGate to port $ASSIGNED_PORT"
-  export ANPR_PORT="$ASSIGNED_PORT"
+if "$BACKEND_DIR/.venv/bin/python" -c "import socket,sys; p=int(sys.argv[1]); s=socket.socket(); busy=(s.connect_ex(('127.0.0.1',p))==0); s.close(); sys.exit(1 if busy else 0)" "$ANPR_PORT"; then
+  :
+else
+  if "$BACKEND_DIR/.venv/bin/python" -c "import sys,urllib.request; p=int(sys.argv[1]); sys.exit(0 if 'Edge ANPR' in urllib.request.urlopen(f'http://127.0.0.1:{p}/health',timeout=1.5).read().decode('utf-8','ignore') else 1)" "$ANPR_PORT" 2>/dev/null; then
+    echo "[INFO] EdgeGate ANPR is already running on port $ANPR_PORT."
+    exit 0
+  fi
+  read -r -p "Port $ANPR_PORT is used by another program. Enter a free port for EdgeGate: " ANPR_PORT
+  export ANPR_PORT
 fi
 
 echo "[3/3] Starting EdgeGate Server on http://0.0.0.0:$ANPR_PORT ..."
 cd "$BACKEND_DIR"
-exec "$BACKEND_DIR/.venv/bin/python" -m uvicorn app.main:app --host 0.0.0.0 --port "$ANPR_PORT"
+while true; do
+  set +e
+  "$BACKEND_DIR/.venv/bin/python" -m uvicorn app.main:app --host 0.0.0.0 --port "$ANPR_PORT"
+  RC=$?
+  set -e
+  if [ "$RC" -eq 42 ]; then
+    echo "[MAINTENANCE] Scheduled fresh restart triggered; relaunching..."
+    sleep 1
+    continue
+  fi
+  exit "$RC"
+done

@@ -30,16 +30,28 @@ if not defined ANPR_PORT set "ANPR_PORT=18472"
 set "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True"
 set "PADDLE_PDX_CACHE_HOME=%BACKEND_DIR%\models\.paddlex"
 set "FLAGS_use_mkldnn=0"
+set "ANPR_SUPERVISED=1"
 
-for /f %%P in ('"%PYTHON_EXE%" -c "import socket,sys; p=int(sys.argv[1]); s=socket.socket(); print(p if s.connect_ex(('127.0.0.1',p))!=0 else p+1)" %ANPR_PORT%') do set "ASSIGNED_PORT=%%P"
-if not "%ASSIGNED_PORT%"=="%ANPR_PORT%" (
-    echo [WARN] Port %ANPR_PORT% is already in use by another app! Reassigning EdgeGate to port %ASSIGNED_PORT%.
-    set "ANPR_PORT=%ASSIGNED_PORT%"
+"%PYTHON_EXE%" -c "import json,socket,sys,urllib.request; p=int(sys.argv[1]); s=socket.socket(); busy=(s.connect_ex(('127.0.0.1',p))==0); s.close(); eg=False; (lambda: None)(); sys.exit(0 if not busy else (2 if 'Edge ANPR' in urllib.request.urlopen(f'http://127.0.0.1:{p}/health',timeout=1.5).read().decode('utf-8','ignore') else 1))" %ANPR_PORT% >nul 2>&1
+if %errorlevel%==2 (
+    echo [INFO] EdgeGate ANPR is already running on port %ANPR_PORT%. Opening Console...
+    start http://127.0.0.1:%ANPR_PORT%
+    exit /b 0
+)
+if %errorlevel%==1 (
+    echo [WARN] Port %ANPR_PORT% is currently used by another program!
+    set /p ANPR_PORT="Enter a free port number to assign to EdgeGate (e.g. 19000): "
 )
 
 echo [3/3] Opening EdgeGate Console at http://127.0.0.1:%ANPR_PORT% ...
 start "" cmd /c "timeout /t 3 >nul && start http://127.0.0.1:%ANPR_PORT%"
 
 pushd "%BACKEND_DIR%"
+:restart_loop
 "%PYTHON_EXE%" -m uvicorn app.main:app --host 0.0.0.0 --port %ANPR_PORT%
+if %errorlevel%==42 (
+    echo [MAINTENANCE] Scheduled fresh restart triggered; clearing caches and relaunching...
+    timeout /t 1 >nul
+    goto restart_loop
+)
 popd

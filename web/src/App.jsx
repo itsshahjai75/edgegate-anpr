@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import api, {
   clearAuthSession,
+  clearBrowserCachesAndCookies,
   getStoredUser,
   getToken,
 } from './api/client';
@@ -175,6 +176,28 @@ export default function App() {
 
     if (payload.event === 'settings_updated' || payload.event === 'data_sync') {
       window.dispatchEvent(new CustomEvent('edgegate:sync', { detail: payload }));
+      return;
+    }
+
+    if (payload.event === 'system_restarting') {
+      setToast({
+        status: 'AUTHORIZED_PLATE',
+        text: 'Scheduled Fresh Restart: clearing caches & refreshing dashboard...',
+      });
+      (async () => {
+        await clearBrowserCachesAndCookies();
+        const deadline = Date.now() + 20000;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 900));
+          try {
+            const h = await api.get('/health', { timeout: 2000 });
+            if (h?.data?.status === 'ok') break;
+          } catch {
+            // waiting for server restart
+          }
+        }
+        window.location.reload();
+      })();
       return;
     }
 

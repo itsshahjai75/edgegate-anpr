@@ -11,7 +11,7 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
-import api, { buildMediaUrl, downloadAuthenticatedFile } from '../api/client';
+import api, { buildMediaUrl, downloadAuthenticatedFile, parseUtcDate } from '../api/client';
 import ColumnSelector, { loadSavedColumns } from '../components/ColumnSelector';
 import PaginationBar from '../components/PaginationBar';
 import PlateHistoryModal, { getAccuracyBorderClass } from '../components/PlateHistoryModal';
@@ -548,7 +548,7 @@ export default function AnalysisPage() {
                 </tr>
               ) : (
                 items.slice((page - 1) * pageSize, page * pageSize).map((row) => {
-                  const tsObj = new Date(row.timestamp);
+                  const tsObj = parseUtcDate(row.timestamp);
                   const tsValid = !Number.isNaN(tsObj.getTime());
                   const hoverReason =
                     row.barrier_error ||

@@ -19,7 +19,7 @@ from app.security import get_current_user, get_current_user_media
 from app.services.barrier_controller import barrier_controller
 from app.services.retention_manager import retention_manager
 from app.services.trace_logger import trace_logger
-from app.services.ws_hub import ws_hub
+from app.services.ws_hub import to_iso_utc, ws_hub
 
 
 router = APIRouter(tags=["Scans & Logs"])
@@ -71,7 +71,7 @@ def serialize_scan_row(row: ScanLog) -> dict:
         "camera_id": row.camera_id,
         "camera_name": row.camera_name,
         "camera_type": getattr(row, "camera_type", None) or "ENTRY",
-        "timestamp": row.timestamp.isoformat(),
+        "timestamp": to_iso_utc(row.timestamp),
         "scan_status": row.scan_status,
         "match_type": row.match_type,
         "detected_text": row.detected_text,

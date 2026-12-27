@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
@@ -13,6 +13,7 @@ from app.database import get_db
 from app.models import AuditLog
 from app.security import get_current_user
 from app.services.trace_logger import trace_logger
+from app.services.ws_hub import to_iso_utc
 
 
 router = APIRouter(
@@ -82,14 +83,15 @@ def query_system_logs(
             if m:
                 ts_str = m.group("ts")
                 try:
-                    dt = datetime.strptime(ts_str.split(".")[0], "%Y-%m-%d %H:%M:%S")
+                    dt_local = datetime.strptime(ts_str.split(".")[0], "%Y-%m-%d %H:%M:%S")
+                    dt_utc = dt_local.astimezone(timezone.utc)
                 except ValueError:
-                    dt = datetime.utcnow()
+                    dt_utc = datetime.now(timezone.utc)
                 entries.append(
                     {
                         "id": f"trace-{idx}",
                         "source": "TRACE",
-                        "timestamp": dt.isoformat(),
+                        "timestamp": dt_utc.isoformat(),
                         "level": m.group("level").strip(),
                         "category": m.group("cat").strip(),
                         "trace_id": m.group("trace") or None,
@@ -102,7 +104,7 @@ def query_system_logs(
                     {
                         "id": f"trace-{idx}",
                         "source": "TRACE",
-                        "timestamp": datetime.utcnow().isoformat(),
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
                         "level": "INFO",
                         "category": "SYSTEM",
                         "trace_id": None,
@@ -120,7 +122,7 @@ def query_system_logs(
                 {
                     "id": f"audit-{row.id}",
                     "source": "AUDIT",
-                    "timestamp": row.created_at.isoformat(),
+                    "timestamp": to_iso_utc(row.created_at),
                     "level": lvl,
                     "category": _map_audit_category(row.action),
                     "trace_id": f"CAM-{row.camera_id}" if row.camera_id else None,
@@ -149,16 +151,20 @@ def query_system_logs(
             if term not in blob:
                 continue
         try:
-            edt = datetime.fromisoformat(e["timestamp"].replace("Z", ""))
+            edt = datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00"))
+            if edt.tzinfo is not None:
+                edt_local = edt.astimezone().replace(tzinfo=None)
+            else:
+                edt_local = edt
         except ValueError:
-            edt = None
-        if edt is not None:
-            if dt_from and edt < dt_from:
+            edt_local = None
+        if edt_local is not None:
+            if dt_from and edt_local < dt_from:
                 continue
-            if dt_to and edt > dt_to:
+            if dt_to and edt_local > dt_to:
                 continue
             if tf or tt:
-                hhmm = edt.strftime("%H:%M")
+                hhmm = edt_local.strftime("%H:%M")
                 if hhmm < (tf or "00:00") or hhmm > (tt or "23:59"):
                     continue
         filtered.append(e)

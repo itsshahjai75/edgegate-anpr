@@ -39,6 +39,7 @@ from app.routers import (
 )
 from app.services.alert_dispatcher import alert_dispatcher
 from app.services.camera_manager import camera_manager
+from app.services.maintenance_scheduler import maintenance_scheduler
 from app.services.plate_recognizer import plate_recognizer
 from app.services.retention_manager import retention_manager
 from app.services.service_control import is_service_enabled
@@ -83,10 +84,12 @@ async def lifespan(_app: FastAPI):
     camera_manager.start_all()
     camera_manager.start_health_monitor()
     alert_dispatcher.start()
+    maintenance_scheduler.start()
     tunnel_manager.start_if_enabled()
     try:
         yield
     finally:
+        maintenance_scheduler.stop()
         tunnel_manager.stop()
         camera_manager.stop_health_monitor()
         camera_manager.stop_all()

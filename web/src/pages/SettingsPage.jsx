@@ -18,7 +18,7 @@ import {
   ShieldCheck,
   Wifi,
 } from 'lucide-react';
-import api, { buildMediaUrl, downloadAuthenticatedFile } from '../api/client';
+import api, { buildMediaUrl, clearBrowserCachesAndCookies, downloadAuthenticatedFile, parseUtcDate } from '../api/client';
 import { BUILD_DATE, WEB_VERSION } from '../version';
 
 export default function SettingsPage({ wsConnected, serviceStatus, onToggleService }) {
@@ -40,6 +40,7 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
     reverse_logging_enabled: true,
     vehicle_only_mode: true,
     retention_days: 30,
+    auto_restart_hours: 1,
     webhook_url: '',
     fcm_enabled: false,
     http_relay_url: '',
@@ -57,6 +58,7 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
   const [newPassword, setNewPassword] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [restartingNow, setRestartingNow] = useState(false);
 
   const loadAll = async () => {
     const [hRes, sRes, qRes, nRes, tRes, lRes, pRes, retRes, licRes] = await Promise.all([
@@ -93,7 +95,32 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
       }
     };
     window.addEventListener('edgegate:sync', onSync);
-    return () => window.removeEventListener('edgegate:sync', onSync);
+    const handleRestartNow = async () => {
+    setRestartingNow(true);
+    setStatusMsg('');
+    setErrorMsg('');
+    try {
+      await api.post('/api/system/restart');
+      setStatusMsg('Fresh restart triggered — clearing browser caches & cookies and reloading...');
+      await clearBrowserCachesAndCookies();
+      const deadline = Date.now() + 20000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 900));
+        try {
+          const h = await api.get('/health', { timeout: 2000 });
+          if (h?.data?.status === 'ok') break;
+        } catch {
+          // waiting for fresh server process
+        }
+      }
+      window.location.reload();
+    } catch (err) {
+      setErrorMsg(err.response?.data?.detail || 'Failed to restart service.');
+      setRestartingNow(false);
+    }
+  };
+
+  return () => window.removeEventListener('edgegate:sync', onSync);
   }, []);
 
   const refreshTraceLogs = async () => {
@@ -128,6 +155,9 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
         barrier_hold_seconds: Math.max(1.0, Math.min(120.0, Number(settings.barrier_hold_seconds ?? 6.0))),
         low_accuracy_action: settings.low_accuracy_action || 'WAIT_GUARD_REMOTE',
         retention_days: Math.max(1, Math.min(365, Number(settings.retention_days ?? 30))),
+        auto_restart_hours: [0, 1, 3, 6, 9, 12].includes(Number(settings.auto_restart_hours))
+          ? Number(settings.auto_restart_hours)
+          : 1,
       });
       setSettings(res.data);
       setStatusMsg('Edge system settings saved.');
@@ -174,6 +204,31 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
       setStatusMsg('Admin password updated successfully.');
     } catch (err) {
       setErrorMsg(err.response?.data?.detail || 'Password update failed.');
+    }
+  };
+
+  const handleRestartNow = async () => {
+    setRestartingNow(true);
+    setStatusMsg('');
+    setErrorMsg('');
+    try {
+      await api.post('/api/system/restart');
+      setStatusMsg('Fresh restart triggered — clearing browser caches & cookies and reloading...');
+      await clearBrowserCachesAndCookies();
+      const deadline = Date.now() + 20000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 900));
+        try {
+          const h = await api.get('/health', { timeout: 2000 });
+          if (h?.data?.status === 'ok') break;
+        } catch {
+          // waiting for fresh server process
+        }
+      }
+      window.location.reload();
+    } catch (err) {
+      setErrorMsg(err.response?.data?.detail || 'Failed to restart service.');
+      setRestartingNow(false);
     }
   };
 
@@ -479,6 +534,49 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
               }
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
             />
+          </div>
+
+          <div className="rounded-xl border border-sky-500/35 bg-sky-950/20 p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <label className="block text-xs font-semibold text-sky-200">
+                  Scheduled Fresh Restart &amp; Cache Clear (Default: Every 1 Hr)
+                </label>
+                <p className="text-[10px] text-slate-400">
+                  Clears backend RAM/caches, camera buffers, and browser cache/cookies (hard refresh) so 24x7 operation never hangs.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={restartingNow}
+                onClick={handleRestartNow}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/50 bg-sky-500/20 hover:bg-sky-500/30 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-sky-200"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${restartingNow ? 'animate-spin' : ''}`} />
+                {restartingNow ? 'Restarting...' : 'Restart & Clear Cache Now'}
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
+              <select
+                value={Number(settings.auto_restart_hours ?? 1)}
+                onChange={(e) =>
+                  setSettings({ ...settings, auto_restart_hours: Number(e.target.value) })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              >
+                <option value={1}>Every 1 Hour (Default - Recommended)</option>
+                <option value={3}>Every 3 Hours</option>
+                <option value={6}>Every 6 Hours</option>
+                <option value={9}>Every 9 Hours</option>
+                <option value={12}>Every 12 Hours</option>
+                <option value={0}>Disabled (Manual Restart Only)</option>
+              </select>
+              <div className="text-[11px] font-mono text-slate-300">
+                {netInfo?.maintenance?.next_restart_at
+                  ? `Next Restart: ${parseUtcDate(netInfo.maintenance.next_restart_at).toLocaleTimeString()}`
+                  : 'Next Restart: On Schedule'}
+              </div>
+            </div>
           </div>
 
           <div>

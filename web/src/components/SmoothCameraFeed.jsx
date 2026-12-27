@@ -41,7 +41,8 @@ export default function SmoothCameraFeed({
       if (!mountedRef.current || inFlightRef.current) return;
       inFlightRef.current = true;
       const sep = src.includes('?') ? '&' : '?';
-      const urlWithBust = `${src}${sep}_t=${Date.now()}`;
+      const liveFlag = live || refreshTick > 0 ? '&live=1' : '';
+      const urlWithBust = `${src}${sep}_t=${Date.now()}${liveFlag}`;
 
       const loader = new Image();
       loader.onload = () => {

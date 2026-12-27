@@ -6,12 +6,12 @@ import {
   Search,
   SlidersHorizontal,
 } from 'lucide-react';
-import api from '../api/client';
+import api, { parseUtcDate } from '../api/client';
 import PaginationBar from '../components/PaginationBar';
 
 function formatLogTimestamp(raw) {
   if (!raw) return '—';
-  const d = new Date(raw);
+  const d = parseUtcDate(raw);
   if (Number.isNaN(d.getTime())) return String(raw);
   return d.toLocaleString(undefined, {
     year: 'numeric',

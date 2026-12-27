@@ -4,23 +4,23 @@ import { Columns3, RotateCcw } from 'lucide-react';
 export const DEFAULT_SCAN_COLUMNS = {
   timestamp: true,
   plate_flat: true,
+  vehicle_type: true,
+  owner_name: true,
   status_action: true,
   camera: true,
+  confidence: true,
   images: true,
-  vehicle_type: false,
-  owner_name: false,
-  confidence: false,
 };
 
 export const SCAN_COLUMN_LABELS = [
   { key: 'timestamp', label: 'Date & Time' },
   { key: 'plate_flat', label: 'Vehicle Plate & Flat' },
+  { key: 'vehicle_type', label: 'Vehicle Type' },
+  { key: 'owner_name', label: 'Owner Name' },
   { key: 'status_action', label: 'Status & Action' },
   { key: 'camera', label: 'Camera / Gate' },
+  { key: 'confidence', label: 'Accuracy %' },
   { key: 'images', label: 'Images (3-View)' },
-  { key: 'vehicle_type', label: 'Vehicle Type (Optional)' },
-  { key: 'owner_name', label: 'Owner Name (Optional)' },
-  { key: 'confidence', label: 'Confidence % (Optional)' },
 ];
 
 export function loadSavedColumns(storageKey) {

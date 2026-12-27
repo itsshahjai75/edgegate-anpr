@@ -146,6 +146,8 @@ class Camera(Base):
     gate_name = Column(String(120), nullable=False, default="Main Gate")
     camera_type = Column(String(16), nullable=False, default="ENTRY")  # ENTRY | EXIT
     speed_profile = Column(String(32), nullable=False, default="HIGH_SPEED_25KMH")
+    stream_mode = Column(String(24), nullable=False, default="AUTO_BEST")  # AUTO_BEST | MAIN_STREAM | SUB_STREAM
+    windshield_enabled = Column(Boolean, nullable=False, default=False)
     is_active = Column(Boolean, nullable=False, default=True)
     plate_roi_json = Column(
         Text,
