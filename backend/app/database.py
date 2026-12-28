@@ -60,6 +60,8 @@ def ensure_schema_migrations() -> None:
             ("flat_number", "VARCHAR(64)"),
             ("mobile_number", "VARCHAR(32)"),
             ("email", "VARCHAR(160)"),
+            ("vehicle_brand", "VARCHAR(64)"),
+            ("vehicle_model", "VARCHAR(64)"),
             ("is_member", "BOOLEAN NOT NULL DEFAULT 1"),
             ("plate_syntax_valid", "BOOLEAN NOT NULL DEFAULT 1"),
         ],
@@ -72,6 +74,8 @@ def ensure_schema_migrations() -> None:
         "scan_logs": [
             ("camera_type", "VARCHAR(16) NOT NULL DEFAULT 'ENTRY'"),
             ("vehicle_type", "VARCHAR(32) NOT NULL DEFAULT 'Unknown'"),
+            ("vehicle_brand", "VARCHAR(64) NOT NULL DEFAULT 'Unknown'"),
+            ("vehicle_model", "VARCHAR(64)"),
             ("resident_id", "INTEGER"),
             ("member_name", "VARCHAR(120)"),
             ("flat_number", "VARCHAR(64)"),

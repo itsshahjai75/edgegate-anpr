@@ -31,6 +31,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _newPassCtrl = TextEditingController();
   String _barrierMode = 'MOCK';
   bool _loading = true;
+  Map<String, dynamic>? _runtime;
+  bool _canBio = false;
+  bool _bioEnabled = false;
+  bool _hasPin = false;
 
   @override
   void initState() {
@@ -61,10 +65,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
     try {
       final h = await widget.api.getHealth();
       final s = await widget.api.getSettings();
+      final rt = await widget.api.getRuntimeStatus().catchError((_) => <String, dynamic>{});
+      final canBio = await widget.api.canUseDeviceLock();
       if (!mounted) return;
       setState(() {
         _health = h;
         _settings = s;
+        _runtime = rt;
+        _canBio = canBio;
+        _bioEnabled = widget.api.deviceBiometricEnabled;
+        _hasPin = widget.api.hasQuickPin;
         const modes = ['NONE', 'MOCK', 'USB_AND_HTTP', 'HTTP_RELAY', 'USB_RELAY'];
         _barrierMode = modes.contains(s.barrierMode) ? s.barrierMode : 'NONE';
         _cooldownCtrl.text = '${s.defaultCooldownSeconds}';
@@ -72,6 +82,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } finally {
       if (mounted) setState(() => _loading = false);
     }
+  }
+
+  Future<void> _promptSetQuickPin() async {
+    final ctrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Set Quick Login PIN'),
+        content: TextField(
+          controller: ctrl,
+          keyboardType: TextInputType.number,
+          obscureText: true,
+          maxLength: 6,
+          decoration: const InputDecoration(labelText: '4-6 Digit PIN (leave blank to remove)'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Save PIN')),
+        ],
+      ),
+    );
+    final val = ctrl.text.trim();
+    ctrl.dispose();
+    if (ok != true) return;
+    await widget.api.setQuickPin(val.isEmpty ? null : val);
+    if (!mounted) return;
+    setState(() => _hasPin = widget.api.hasQuickPin);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(_hasPin ? 'Quick PIN saved' : 'Quick PIN removed')),
+    );
   }
 
   Future<void> _saveSettings() async {
@@ -177,30 +217,91 @@ class _SettingsScreenState extends State<SettingsScreen> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text(
-                  'Master EdgeGate Service: ${_settings?.serviceEnabled == false ? "PAUSED" : "ACTIVE"}',
+                  'System Control (${_runtime?['service_state'] ?? (_settings?.serviceEnabled == false ? "PAUSED" : "ACTIVE")})',
                   style: const TextStyle(fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 6),
-                const Text(
-                  'Pause in 1 tap after a demo, for billing lock, or to prevent clashing with another ANPR setup.',
-                  style: TextStyle(fontSize: 12, color: Colors.white70),
-                ),
+                Text('Last Restarted: ${formatEdgeDateTime(_runtime?['last_restarted_at']?.toString())}'),
+                Text('Last Cache Cleared: ${formatEdgeDateTime(_runtime?['last_cache_cleared_at']?.toString())}'),
                 const SizedBox(height: 10),
-                FilledButton.tonalIcon(
-                  onPressed: () async {
-                    final next = _settings?.serviceEnabled == false;
-                    await widget.api.toggleService(
-                      enabled: next,
-                      reason: next ? '' : 'Paused from Mobile Admin',
-                    );
-                    _load();
-                  },
-                  icon: Icon(_settings?.serviceEnabled == false
-                      ? Icons.play_arrow
-                      : Icons.pause),
-                  label: Text(_settings?.serviceEnabled == false
-                      ? 'Resume EdgeGate Service'
-                      : 'Pause EdgeGate Service'),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: () async {
+                        final st = _runtime?['service_state']?.toString() ?? 'ACTIVE';
+                        await widget.api.toggleService(action: st == 'STOPPED' ? 'start' : 'stop');
+                        _load();
+                      },
+                      icon: Icon((_runtime?['service_state'] == 'STOPPED') ? Icons.play_arrow : Icons.stop),
+                      label: Text((_runtime?['service_state'] == 'STOPPED') ? 'Start' : 'Stop'),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: () async {
+                        final active = _settings?.serviceEnabled != false;
+                        await widget.api.toggleService(action: active ? 'pause' : 'resume');
+                        _load();
+                      },
+                      icon: Icon((_settings?.serviceEnabled == false) ? Icons.play_arrow : Icons.pause),
+                      label: Text((_settings?.serviceEnabled == false) ? 'Resume' : 'Pause'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final messenger = ScaffoldMessenger.of(context);
+                        await widget.api.restartService();
+                        if (!mounted) return;
+                        messenger.showSnackBar(
+                          const SnackBar(content: Text('Fresh restart & cache clear triggered')),
+                        );
+                        _load();
+                      },
+                      icon: const Icon(Icons.restart_alt),
+                      label: const Text('Restart'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        await widget.api.clearSystemCaches();
+                        _load();
+                      },
+                      icon: const Icon(Icons.cleaning_services_outlined),
+                      label: const Text('Clear Cache'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text('Quick Login & Device Security', style: TextStyle(fontWeight: FontWeight.bold)),
+                const SizedBox(height: 6),
+                const Text(
+                  'Requires Remember Me enabled on Login. Sessions auto-lock after 15m inactivity or closing app.',
+                  style: TextStyle(fontSize: 11, color: Colors.white70),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Fingerprint / Device Lock Login', style: TextStyle(fontSize: 13)),
+                  subtitle: Text(_canBio ? 'Use phone fingerprint or lock screen' : 'No device lock configured on phone'),
+                  value: _bioEnabled && _canBio,
+                  onChanged: _canBio
+                      ? (v) async {
+                          await widget.api.setDeviceBiometricEnabled(v);
+                          if (mounted) setState(() => _bioEnabled = v);
+                        }
+                      : null,
+                ),
+                OutlinedButton.icon(
+                  onPressed: _promptSetQuickPin,
+                  icon: const Icon(Icons.pin),
+                  label: Text(_hasPin ? 'Change / Remove Quick PIN' : 'Set 4-6 Digit Quick PIN'),
                 ),
               ],
             ),

@@ -3,12 +3,14 @@ import '../services/api_service.dart';
 
 class LoginScreen extends StatefulWidget {
   final ApiService api;
+  final String logoutNotice;
   final VoidCallback onLoginSuccess;
   final VoidCallback onServerSwitched;
 
   const LoginScreen({
     super.key,
     required this.api,
+    this.logoutNotice = '',
     required this.onLoginSuccess,
     required this.onServerSwitched,
   });
@@ -22,6 +24,9 @@ class _LoginScreenState extends State<LoginScreen> {
   final _passCtrl = TextEditingController();
   late final TextEditingController _urlCtrl;
   bool _isRemote = false;
+  bool _rememberMe = false;
+  bool _obscurePass = true;
+  bool _canDeviceLock = false;
   bool _loading = false;
   String? _statusMsg;
   String? _error;
@@ -31,6 +36,19 @@ class _LoginScreenState extends State<LoginScreen> {
     super.initState();
     _isRemote = widget.api.serverUrl.startsWith('https://');
     _urlCtrl = TextEditingController(text: widget.api.serverUrl);
+    _rememberMe = widget.api.rememberMe;
+    if (_rememberMe) {
+      _userCtrl.text = widget.api.savedUsername;
+      _passCtrl.text = widget.api.savedPassword;
+    }
+    _checkBiometric();
+  }
+
+  Future<void> _checkBiometric() async {
+    final can = await widget.api.canUseDeviceLock();
+    if (mounted) {
+      setState(() => _canDeviceLock = can);
+    }
   }
 
   @override
@@ -75,6 +93,29 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
+  Future<void> _autoConnect() async {
+    setState(() {
+      _error = null;
+      _statusMsg = 'Checking Local Wi-Fi & Remote Internet URL...';
+    });
+    try {
+      final resolved = await widget.api.autoResolveServerUrl();
+      if (!mounted) return;
+      setState(() {
+        _urlCtrl.text = resolved;
+        _isRemote = resolved.startsWith('https://');
+        _statusMsg = 'Connected automatically to $resolved';
+      });
+      widget.onServerSwitched();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _statusMsg = null;
+        _error = e.toString();
+      });
+    }
+  }
+
   Future<void> _login() async {
     setState(() {
       _error = null;
@@ -82,7 +123,90 @@ class _LoginScreenState extends State<LoginScreen> {
     });
     try {
       await widget.api.setServerUrl(_urlCtrl.text, isRemotePreset: _isRemote);
-      await widget.api.login(_userCtrl.text.trim(), _passCtrl.text);
+      try {
+        await widget.api.login(_userCtrl.text.trim(), _passCtrl.text);
+      } catch (_) {
+        // Automatic failover to Remote HTTPS or Local Wi-Fi if user moved between Wi-Fi & 4G/5G
+        await widget.api.autoResolveServerUrl();
+        _urlCtrl.text = widget.api.serverUrl;
+        await widget.api.login(_userCtrl.text.trim(), _passCtrl.text);
+      }
+      await widget.api.saveRememberedCredentials(
+        _userCtrl.text.trim(),
+        _passCtrl.text,
+        _rememberMe,
+      );
+      if (mounted) widget.onLoginSuccess();
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _unlockWithDeviceBiometric() async {
+    setState(() {
+      _error = null;
+      _loading = true;
+    });
+    try {
+      final passed = await widget.api.authenticateWithDeviceLock();
+      if (!passed) {
+        if (mounted) setState(() => _error = 'Fingerprint / device unlock cancelled.');
+        return;
+      }
+      await widget.api.setServerUrl(_urlCtrl.text, isRemotePreset: _isRemote);
+      await widget.api.quickLoginWithSavedCredentials();
+      if (mounted) widget.onLoginSuccess();
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _unlockWithPin() async {
+    final pinCtrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Quick PIN Unlock'),
+        content: TextField(
+          controller: pinCtrl,
+          keyboardType: TextInputType.number,
+          obscureText: true,
+          maxLength: 6,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: 'Enter 4-6 Digit Quick PIN',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Unlock'),
+          ),
+        ],
+      ),
+    );
+    final entered = pinCtrl.text.trim();
+    pinCtrl.dispose();
+    if (ok != true) return;
+    if (!widget.api.verifyQuickPin(entered)) {
+      setState(() => _error = 'Incorrect Quick PIN.');
+      return;
+    }
+    setState(() {
+      _error = null;
+      _loading = true;
+    });
+    try {
+      await widget.api.setServerUrl(_urlCtrl.text, isRemotePreset: _isRemote);
+      await widget.api.quickLoginWithSavedCredentials();
       if (mounted) widget.onLoginSuccess();
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
@@ -93,6 +217,10 @@ class _LoginScreenState extends State<LoginScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final hasSavedCreds = widget.api.savedUsername.isNotEmpty && widget.api.savedPassword.isNotEmpty;
+    final showBioBtn = hasSavedCreds && widget.api.deviceBiometricEnabled && _canDeviceLock;
+    final showPinBtn = hasSavedCreds && widget.api.hasQuickPin;
+
     return Scaffold(
       body: SafeArea(
         child: Center(
@@ -146,17 +274,42 @@ class _LoginScreenState extends State<LoginScreen> {
                       controller: _urlCtrl,
                       decoration: InputDecoration(
                         labelText: _isRemote
-                            ? 'Remote HTTPS Tunnel URL'
-                            : 'Local Edge Server IP URL',
+                            ? 'Remote HTTPS Tunnel URL (Mobile Data)'
+                            : 'Local Edge Server IP URL (Gate Wi-Fi)',
                         hintText: _isRemote
                             ? 'https://gate.yourdomain.com'
                             : 'http://192.168.1.100:18472',
-                        suffixIcon: IconButton(
-                          icon: const Icon(Icons.network_check),
-                          onPressed: _probeServer,
+                        suffixIcon: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              tooltip: 'Auto-Detect Best Server (Wi-Fi / Mobile Net)',
+                              icon: const Icon(Icons.sync_alt),
+                              onPressed: _autoConnect,
+                            ),
+                            IconButton(
+                              tooltip: 'Test Connection',
+                              icon: const Icon(Icons.network_check),
+                              onPressed: _probeServer,
+                            ),
+                          ],
                         ),
                       ),
                     ),
+                    if (widget.logoutNotice.isNotEmpty && _error == null)
+                      Container(
+                        margin: const EdgeInsets.only(top: 10),
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: Colors.amber.withAlpha(30),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.amber),
+                        ),
+                        child: Text(
+                          widget.logoutNotice,
+                          style: const TextStyle(fontSize: 12, color: Colors.amber),
+                        ),
+                      ),
                     if (_statusMsg != null)
                       Padding(
                         padding: const EdgeInsets.only(top: 6),
@@ -177,31 +330,80 @@ class _LoginScreenState extends State<LoginScreen> {
                         child: Text(_error!, style: const TextStyle(fontSize: 12)),
                       ),
                     const SizedBox(height: 14),
-                    TextField(
-                      controller: _userCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'Username',
-                        prefixIcon: Icon(Icons.person_outline),
+                    AutofillGroup(
+                      child: Column(
+                        children: [
+                          TextField(
+                            controller: _userCtrl,
+                            autofillHints: const [AutofillHints.username],
+                            decoration: const InputDecoration(
+                              labelText: 'Username',
+                              prefixIcon: Icon(Icons.person_outline),
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          TextField(
+                            controller: _passCtrl,
+                            obscureText: _obscurePass,
+                            autofillHints: const [AutofillHints.password],
+                            decoration: InputDecoration(
+                              labelText: 'Password',
+                              prefixIcon: const Icon(Icons.lock_outline),
+                              suffixIcon: IconButton(
+                                icon: Icon(_obscurePass ? Icons.visibility : Icons.visibility_off),
+                                onPressed: () => setState(() => _obscurePass = !_obscurePass),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: _passCtrl,
-                      obscureText: true,
-                      decoration: const InputDecoration(
-                        labelText: 'Password',
-                        prefixIcon: Icon(Icons.lock_outline),
+                    const SizedBox(height: 6),
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      value: _rememberMe,
+                      onChanged: (v) {
+                        setState(() => _rememberMe = v ?? false);
+                      },
+                      title: const Text(
+                        'Remember Me (Save ID & Password)',
+                        style: TextStyle(fontSize: 12),
                       ),
                     ),
-                    const SizedBox(height: 18),
+                    const SizedBox(height: 10),
                     FilledButton.icon(
                       onPressed: _loading ? null : _login,
                       icon: const Icon(Icons.login),
                       label: Text(_loading ? 'Signing in...' : 'Sign In'),
                     ),
+                    if (showBioBtn || showPinBtn) ...[
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          if (showBioBtn)
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                onPressed: _loading ? null : _unlockWithDeviceBiometric,
+                                icon: const Icon(Icons.fingerprint),
+                                label: const Text('Fingerprint / Lock'),
+                              ),
+                            ),
+                          if (showBioBtn && showPinBtn) const SizedBox(width: 8),
+                          if (showPinBtn)
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                onPressed: _loading ? null : _unlockWithPin,
+                                icon: const Icon(Icons.pin),
+                                label: const Text('Quick PIN'),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
                     const SizedBox(height: 12),
                     const Text(
-                      'EdgeGate Mobile v2.1.5 · Subscription Licensed',
+                      'EdgeGate Mobile v2.1.6 · Auto-locks on Idle/Exit',
                       textAlign: TextAlign.center,
                       style: TextStyle(fontSize: 11, color: Colors.white54),
                     ),

@@ -86,6 +86,7 @@ a = Analysis(
         "app.routers.vehicles",
         "app.routers.ws",
         "app.services.auto_discovery",
+        "app.services.brand_recognizer",
         "app.services.license_manager",
         "app.services.maintenance_scheduler",
         "app.services.retention_manager",

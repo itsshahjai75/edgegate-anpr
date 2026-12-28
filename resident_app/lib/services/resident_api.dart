@@ -2,36 +2,139 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+const _weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+DateTime? parseResidentUtc(String raw) {
+  var s = raw.trim();
+  if (s.isEmpty) return null;
+  if (RegExp(r'^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}').hasMatch(s) &&
+      !RegExp(r'(Z|[+-]\d{2}:?\d{2})$', caseSensitive: false).hasMatch(s)) {
+    s = '${s.replaceFirst(' ', 'T')}Z';
+  }
+  return DateTime.tryParse(s)?.toLocal();
+}
+
+String formatResidentDateTime(String? raw) {
+  if (raw == null || raw.trim().isEmpty) return '—';
+  final d = parseResidentUtc(raw);
+  if (d == null) return raw;
+  final dd = d.day.toString().padLeft(2, '0');
+  final mm = d.month.toString().padLeft(2, '0');
+  final yyyy = d.year.toString();
+  final eee = _weekdays[(d.weekday - 1).clamp(0, 6)];
+  final h12 = d.hour % 12 == 0 ? 12 : d.hour % 12;
+  final hh = h12.toString().padLeft(2, '0');
+  final mi = d.minute.toString().padLeft(2, '0');
+  final ss = d.second.toString().padLeft(2, '0');
+  final ampm = d.hour >= 12 ? 'PM' : 'AM';
+  return '$dd-$mm-$yyyy $eee $hh:$mi:$ss $ampm';
+}
+
 class ResidentApiService {
   static const _keyServerUrl = 'resident_server_url';
+  static const _keyLocalUrl = 'resident_local_url';
+  static const _keyRemoteUrl = 'resident_remote_url';
   static const _keyToken = 'resident_jwt_token';
+  static const _keyRememberFlag = 'res_remember_me';
+  static const _keyRememberUser = 'res_remember_user';
+  static const _keyRememberPass = 'res_remember_pass';
 
   String _serverUrl = 'http://192.168.1.10:18472';
+  String _localUrl = 'http://192.168.1.10:18472';
+  String _remoteUrl = '';
   String? _token;
+  bool _rememberMe = false;
+  String _savedUser = '';
+  String _savedPass = '';
 
   String get serverUrl => _serverUrl;
+  String get localUrl => _localUrl;
+  String get remoteUrl => _remoteUrl;
   bool get hasToken => _token != null && _token!.isNotEmpty;
+  bool get rememberMe => _rememberMe;
+  String get savedUsername => _savedUser;
+  String get savedPassword => _savedPass;
 
   Future<void> init() async {
     final prefs = await SharedPreferences.getInstance();
-    _serverUrl = prefs.getString(_keyServerUrl) ?? _serverUrl;
-    _token = prefs.getString(_keyToken);
+    _localUrl = prefs.getString(_keyLocalUrl) ?? _localUrl;
+    _remoteUrl = prefs.getString(_keyRemoteUrl) ?? _remoteUrl;
+    _serverUrl = _clean(prefs.getString(_keyServerUrl) ?? _localUrl);
+    // Keep session token in memory only (exit/inactivity requires sign-in)
+    await prefs.remove(_keyToken);
+    _token = null;
+    _rememberMe = prefs.getBool(_keyRememberFlag) ?? false;
+    _savedUser = prefs.getString(_keyRememberUser) ?? '';
+    final enc = prefs.getString(_keyRememberPass) ?? '';
+    if (enc.isNotEmpty) {
+      try {
+        _savedPass = utf8.decode(base64Decode(enc));
+      } catch (_) {
+        _savedPass = '';
+      }
+    }
   }
 
-  Future<void> setServerUrl(String url) async {
-    _serverUrl = url.trim().replaceAll(RegExp(r'/+$'), '');
+  String _clean(String u) => u.trim().replaceAll(RegExp(r'/+$'), '');
+
+  Future<void> setServerUrl(String url, {bool? isRemotePreset}) async {
+    final cleaned = _clean(url);
+    _serverUrl = cleaned;
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_keyServerUrl, _serverUrl);
+    await prefs.setString(_keyServerUrl, cleaned);
+    if (isRemotePreset == true) {
+      _remoteUrl = cleaned;
+      await prefs.setString(_keyRemoteUrl, cleaned);
+    } else if (isRemotePreset == false) {
+      _localUrl = cleaned;
+      await prefs.setString(_keyLocalUrl, cleaned);
+    }
+  }
+
+  Future<void> saveRememberedCredentials(String username, String password, bool remember) async {
+    final prefs = await SharedPreferences.getInstance();
+    _rememberMe = remember;
+    if (!remember) {
+      _savedUser = '';
+      _savedPass = '';
+      await prefs.setBool(_keyRememberFlag, false);
+      await prefs.remove(_keyRememberUser);
+      await prefs.remove(_keyRememberPass);
+      return;
+    }
+    _savedUser = username;
+    _savedPass = password;
+    await prefs.setBool(_keyRememberFlag, true);
+    await prefs.setString(_keyRememberUser, username);
+    await prefs.setString(_keyRememberPass, base64Encode(utf8.encode(password)));
   }
 
   Future<void> setToken(String? token) async {
     _token = token;
-    final prefs = await SharedPreferences.getInstance();
-    if (token == null) {
-      await prefs.remove(_keyToken);
-    } else {
-      await prefs.setString(_keyToken, token);
+  }
+
+  Future<String> autoResolveServerUrl() async {
+    final candidates = <String>[
+      _serverUrl,
+      if (_localUrl.isNotEmpty && _localUrl != _serverUrl) _localUrl,
+      if (_remoteUrl.isNotEmpty && _remoteUrl != _serverUrl) _remoteUrl,
+    ];
+    for (final c in candidates) {
+      final cleaned = _clean(c);
+      if (cleaned.isEmpty) continue;
+      try {
+        final resp = await http
+            .get(Uri.parse('$cleaned/health'))
+            .timeout(const Duration(seconds: 3));
+        if (resp.statusCode == 200) {
+          _serverUrl = cleaned;
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString(_keyServerUrl, cleaned);
+          return cleaned;
+        }
+      } catch (_) {}
     }
+    throw Exception('Unable to reach Gate Server on Wi-Fi or Mobile Internet.');
   }
 
   Map<String, String> get _headers => {

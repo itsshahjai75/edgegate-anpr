@@ -19,6 +19,7 @@ from app.models import AuditLog, BulkUploadBatch, BulkUploadItem, ResidentProfil
 from app.schemas import normalize_plate_text, validate_plate_syntax
 from app.security import get_current_user, get_current_user_media, hash_password
 from app.services.trace_logger import trace_logger
+from app.services.ws_hub import to_iso_utc
 
 
 router = APIRouter(prefix="/api/vehicles/bulk", tags=["Bulk Excel & CSV Import"])
@@ -91,7 +92,7 @@ def _serialize_batch(batch: BulkUploadBatch, *, replaced_count: int = 0, skipped
         "missing_fields_count": batch.missing_fields_count,
         "unresolved_count": len(unresolved),
         "uploaded_by": batch.uploaded_by,
-        "created_at": batch.created_at.isoformat(),
+        "created_at": to_iso_utc(batch.created_at),
         "message": (
             f"{batch.imported_count}/{batch.total_rows} entries added successfully"
             + (f"; {len(unresolved)} row(s) need attention." if unresolved else ".")

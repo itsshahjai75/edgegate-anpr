@@ -76,6 +76,8 @@ def serialize_scan_row(row: ScanLog) -> dict:
         "match_type": row.match_type,
         "detected_text": row.detected_text,
         "vehicle_type": getattr(row, "vehicle_type", None) or "Unknown",
+        "vehicle_brand": getattr(row, "vehicle_brand", None) or "Unknown",
+        "vehicle_model": getattr(row, "vehicle_model", None),
         "matched_company": row.matched_company,
         "resident_id": getattr(row, "resident_id", None),
         "member_name": getattr(row, "member_name", None),
@@ -107,11 +109,12 @@ def list_scan_logs(
     scan_status: Optional[str] = Query(default=None),
     verified: Optional[bool] = Query(default=None),
     vehicle_type: Optional[str] = Query(default=None),
+    vehicle_brand: Optional[str] = Query(default=None),
     hours: Optional[int] = Query(default=None, ge=1, le=2160),
     limit: int = Query(default=50, ge=1, le=500),
     db: Session = Depends(get_db),
 ) -> list[dict]:
-    """List recent vehicle/logo scan logs with optional 24h, vehicle_type & verified filters."""
+    """List recent vehicle/logo scan logs with optional 24h, vehicle_type, vehicle_brand & verified filters."""
     query = db.query(ScanLog)
     if camera_id is not None:
         query = query.filter(ScanLog.camera_id == camera_id)
@@ -121,6 +124,8 @@ def list_scan_logs(
         query = query.filter(ScanLog.is_verified.is_(verified))
     if vehicle_type and vehicle_type.lower() != "all":
         query = query.filter(ScanLog.vehicle_type == vehicle_type)
+    if vehicle_brand and vehicle_brand.lower() != "all":
+        query = query.filter(ScanLog.vehicle_brand == vehicle_brand)
     if hours is not None:
         cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=hours)
         query = query.filter(ScanLog.timestamp >= cutoff)
@@ -440,7 +445,7 @@ def list_audit_logs(
             "action": r.action,
             "camera_id": r.camera_id,
             "details": r.details,
-            "created_at": r.created_at.isoformat(),
+            "created_at": to_iso_utc(r.created_at),
         }
         for r in rows
     ]
@@ -465,8 +470,8 @@ def get_alert_queue_status(
                 "status": item.status,
                 "attempts": item.attempts,
                 "last_error": item.last_error,
-                "created_at": item.created_at.isoformat(),
-                "sent_at": item.sent_at.isoformat() if item.sent_at else None,
+                "created_at": to_iso_utc(item.created_at),
+                "sent_at": to_iso_utc(item.sent_at) if item.sent_at else None,
             }
             for item in recent
         ],

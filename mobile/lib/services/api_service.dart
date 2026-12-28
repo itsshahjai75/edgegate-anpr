@@ -1,7 +1,36 @@
 import 'dart:convert';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/anpr_models.dart';
+
+const _weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+DateTime? parseUtcDateTime(String raw) {
+  var s = raw.trim();
+  if (s.isEmpty) return null;
+  if (RegExp(r'^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}').hasMatch(s) &&
+      !RegExp(r'(Z|[+-]\d{2}:?\d{2})$', caseSensitive: false).hasMatch(s)) {
+    s = '${s.replaceFirst(' ', 'T')}Z';
+  }
+  return DateTime.tryParse(s)?.toLocal();
+}
+
+String formatEdgeDateTime(String? raw) {
+  if (raw == null || raw.trim().isEmpty) return '—';
+  final d = parseUtcDateTime(raw);
+  if (d == null) return raw;
+  final dd = d.day.toString().padLeft(2, '0');
+  final mm = d.month.toString().padLeft(2, '0');
+  final yyyy = d.year.toString();
+  final eee = _weekdays[(d.weekday - 1).clamp(0, 6)];
+  final h12 = d.hour % 12 == 0 ? 12 : d.hour % 12;
+  final hh = h12.toString().padLeft(2, '0');
+  final mi = d.minute.toString().padLeft(2, '0');
+  final ss = d.second.toString().padLeft(2, '0');
+  final ampm = d.hour >= 12 ? 'PM' : 'AM';
+  return '$dd-$mm-$yyyy $eee $hh:$mi:$ss $ampm';
+}
 
 class ApiException implements Exception {
   final int statusCode;
@@ -13,28 +42,150 @@ class ApiException implements Exception {
 }
 
 class ApiService {
+  static const _deviceAuthChannel = MethodChannel('edgegate/device_auth');
+  static const _shareChannel = MethodChannel('edgegate/share');
   static const _kServerUrlKey = 'anpr_server_url';
   static const _kLocalUrlKey = 'anpr_local_url';
   static const _kRemoteUrlKey = 'anpr_remote_url';
   static const _kTokenKey = 'anpr_jwt_token';
+  static const _kRememberFlagKey = 'eg_remember_me';
+  static const _kRememberUserKey = 'eg_remember_user';
+  static const _kRememberPassKey = 'eg_remember_pass';
+  static const _kQuickPinKey = 'eg_quick_pin';
+  static const _kDeviceBioKey = 'eg_device_bio';
 
   String _serverUrl = 'http://192.168.1.100:18472';
   String _localUrl = 'http://192.168.1.100:18472';
   String _remoteUrl = 'https://gate.yourdomain.com';
   String _token = '';
+  bool _rememberMe = false;
+  String _savedUser = '';
+  String _savedPass = '';
+  String _quickPin = '';
+  bool _deviceBioEnabled = false;
 
   String get serverUrl => _serverUrl;
   String get localUrl => _localUrl;
   String get remoteUrl => _remoteUrl;
   String get token => _token;
   bool get hasToken => _token.isNotEmpty;
+  bool get rememberMe => _rememberMe;
+  String get savedUsername => _savedUser;
+  String get savedPassword => _savedPass;
+  bool get hasQuickPin => _quickPin.isNotEmpty;
+  bool get deviceBiometricEnabled => _deviceBioEnabled;
 
   Future<void> init() async {
     final prefs = await SharedPreferences.getInstance();
     _localUrl = prefs.getString(_kLocalUrlKey) ?? _localUrl;
     _remoteUrl = prefs.getString(_kRemoteUrlKey) ?? _remoteUrl;
     _serverUrl = _cleanUrl(prefs.getString(_kServerUrlKey) ?? _localUrl);
-    _token = prefs.getString(_kTokenKey) ?? '';
+    // Active session token is kept in memory only (closing app requires sign-in / quick unlock)
+    await prefs.remove(_kTokenKey);
+    _token = '';
+    _rememberMe = prefs.getBool(_kRememberFlagKey) ?? false;
+    _savedUser = prefs.getString(_kRememberUserKey) ?? '';
+    final encodedPass = prefs.getString(_kRememberPassKey) ?? '';
+    if (encodedPass.isNotEmpty) {
+      try {
+        _savedPass = utf8.decode(base64Decode(encodedPass));
+      } catch (_) {
+        _savedPass = '';
+      }
+    }
+    _quickPin = prefs.getString(_kQuickPinKey) ?? '';
+    _deviceBioEnabled = prefs.getBool(_kDeviceBioKey) ?? false;
+  }
+
+  Future<void> saveRememberedCredentials(String username, String password, bool remember) async {
+    final prefs = await SharedPreferences.getInstance();
+    _rememberMe = remember;
+    if (!remember) {
+      _savedUser = '';
+      _savedPass = '';
+      await prefs.setBool(_kRememberFlagKey, false);
+      await prefs.remove(_kRememberUserKey);
+      await prefs.remove(_kRememberPassKey);
+      return;
+    }
+    _savedUser = username;
+    _savedPass = password;
+    await prefs.setBool(_kRememberFlagKey, true);
+    await prefs.setString(_kRememberUserKey, username);
+    await prefs.setString(_kRememberPassKey, base64Encode(utf8.encode(password)));
+  }
+
+  Future<void> setQuickPin(String? pin) async {
+    final prefs = await SharedPreferences.getInstance();
+    final cleaned = (pin ?? '').trim();
+    if (cleaned.isEmpty) {
+      _quickPin = '';
+      await prefs.remove(_kQuickPinKey);
+    } else {
+      _quickPin = cleaned;
+      await prefs.setString(_kQuickPinKey, cleaned);
+    }
+  }
+
+  bool verifyQuickPin(String pin) => _quickPin.isNotEmpty && _quickPin == pin.trim();
+
+  Future<void> setDeviceBiometricEnabled(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    _deviceBioEnabled = enabled;
+    await prefs.setBool(_kDeviceBioKey, enabled);
+  }
+
+  Future<bool> canUseDeviceLock() async {
+    try {
+      final ok = await _deviceAuthChannel.invokeMethod<bool>('canAuthenticate');
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> authenticateWithDeviceLock() async {
+    try {
+      final ok = await _deviceAuthChannel.invokeMethod<bool>('authenticate', {
+        'title': 'EdgeGate Quick Unlock',
+        'subtitle': 'Verify fingerprint, face, or device PIN to login',
+      });
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<AuthTokenResponse> quickLoginWithSavedCredentials() async {
+    if (_savedUser.isEmpty || _savedPass.isEmpty) {
+      throw ApiException(400, 'Enable Remember Me and sign in once first to use quick unlock.');
+    }
+    return login(_savedUser, _savedPass);
+  }
+
+  /// Try active URL, then automatically fail over between Local Wi-Fi and Remote HTTPS Internet URL.
+  Future<String> autoResolveServerUrl() async {
+    final candidates = <String>[
+      _serverUrl,
+      if (_localUrl.isNotEmpty && _localUrl != _serverUrl) _localUrl,
+      if (_remoteUrl.isNotEmpty && _remoteUrl != _serverUrl && !_remoteUrl.contains('yourdomain.com')) _remoteUrl,
+    ];
+    for (final candidate in candidates) {
+      final cleaned = _cleanUrl(candidate);
+      if (cleaned.isEmpty) continue;
+      try {
+        final res = await http
+            .get(Uri.parse('$cleaned/health'), headers: _headers(jsonBody: false))
+            .timeout(const Duration(seconds: 3));
+        if (res.statusCode == 200) {
+          _serverUrl = cleaned;
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString(_kServerUrlKey, cleaned);
+          return cleaned;
+        }
+      } catch (_) {}
+    }
+    throw ApiException(503, 'Cannot reach Local Wi-Fi or Remote HTTPS server.');
   }
 
   String _cleanUrl(String url) => url.trim().replaceAll(RegExp(r'/+$'), '');
@@ -55,8 +206,6 @@ class ApiService {
 
   Future<void> setToken(String token) async {
     _token = token;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_kTokenKey, token);
   }
 
   Future<void> clearToken() async {
@@ -329,14 +478,39 @@ class ApiService {
     return _decodeResponse(res) as Map<String, dynamic>;
   }
 
-  Future<Map<String, dynamic>> toggleService({bool? enabled, String reason = ''}) async {
+  Future<Map<String, dynamic>> toggleService({bool? enabled, String? action, String reason = ''}) async {
     final res = await http.post(
       Uri.parse('$_serverUrl/api/system/service/toggle'),
       headers: _headers(),
       body: jsonEncode({
+        if (action != null) 'action': action,
         if (enabled != null) 'enabled': enabled,
         'reason': reason,
       }),
+    );
+    return _decodeResponse(res) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> getRuntimeStatus() async {
+    final res = await http.get(
+      Uri.parse('$_serverUrl/api/system/runtime'),
+      headers: _headers(jsonBody: false),
+    );
+    return _decodeResponse(res) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> restartService() async {
+    final res = await http.post(
+      Uri.parse('$_serverUrl/api/system/restart'),
+      headers: _headers(jsonBody: false),
+    );
+    return _decodeResponse(res) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> clearSystemCaches() async {
+    final res = await http.post(
+      Uri.parse('$_serverUrl/api/system/cache/clear'),
+      headers: _headers(jsonBody: false),
     );
     return _decodeResponse(res) as Map<String, dynamic>;
   }
@@ -374,6 +548,93 @@ class ApiService {
     );
     final list = _decodeResponse(res) as List<dynamic>;
     return list.map((e) => ScanEventModel.fromJson(e as Map<String, dynamic>)).toList();
+  }
+
+  Future<ScanEventModel> confirmScan(int scanId) async {
+    final res = await http.post(
+      Uri.parse('$_serverUrl/api/scans/$scanId/confirm'),
+      headers: _headers(jsonBody: false),
+    );
+    return ScanEventModel.fromJson(_decodeResponse(res) as Map<String, dynamic>);
+  }
+
+  Future<ScanEventModel> rejectScan(int scanId) async {
+    final res = await http.post(
+      Uri.parse('$_serverUrl/api/scans/$scanId/reject'),
+      headers: _headers(jsonBody: false),
+    );
+    return ScanEventModel.fromJson(_decodeResponse(res) as Map<String, dynamic>);
+  }
+
+  Future<Map<String, dynamic>> getAnalysisReport({
+    String? status,
+    String? dateFrom,
+    String? dateTo,
+    String? search,
+    int limit = 200,
+  }) async {
+    final params = <String, String>{'limit': '$limit', 'sort': 'recent'};
+    if (status != null && status.isNotEmpty) params['status'] = status;
+    if (dateFrom != null && dateFrom.isNotEmpty) params['date_from'] = dateFrom;
+    if (dateTo != null && dateTo.isNotEmpty) params['date_to'] = dateTo;
+    if (search != null && search.trim().isNotEmpty) params['search'] = search.trim();
+    final uri = Uri.parse('$_serverUrl/api/analysis/logs').replace(queryParameters: params);
+    final res = await http.get(uri, headers: _headers(jsonBody: false));
+    return _decodeResponse(res) as Map<String, dynamic>;
+  }
+
+  Future<Uint8List> downloadReportBytes(
+    String kind, {
+    String? status,
+    String? dateFrom,
+    String? dateTo,
+    String? search,
+  }) async {
+    final params = <String, String>{'sort': 'recent'};
+    if (status != null && status.isNotEmpty) params['status'] = status;
+    if (dateFrom != null && dateFrom.isNotEmpty) params['date_from'] = dateFrom;
+    if (dateTo != null && dateTo.isNotEmpty) params['date_to'] = dateTo;
+    if (search != null && search.trim().isNotEmpty) params['search'] = search.trim();
+    final uri = Uri.parse('$_serverUrl/api/analysis/export/$kind').replace(queryParameters: params);
+    final res = await http
+        .get(uri, headers: _headers(jsonBody: false))
+        .timeout(const Duration(seconds: 45));
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw ApiException(res.statusCode, 'Report export failed (${res.statusCode})');
+    }
+    return res.bodyBytes;
+  }
+
+  Future<String> saveReportToDownloads(String filename, String mimeType, Uint8List bytes) async {
+    final saved = await _shareChannel.invokeMethod<String>('saveToDownloads', {
+      'filename': filename,
+      'mimeType': mimeType,
+      'bytes': bytes,
+    });
+    return saved ?? filename;
+  }
+
+  Future<void> shareReportFile(
+    String filename,
+    String mimeType,
+    Uint8List bytes, {
+    String text = '',
+    bool whatsappOnly = false,
+  }) async {
+    await _shareChannel.invokeMethod('shareFile', {
+      'filename': filename,
+      'mimeType': mimeType,
+      'bytes': bytes,
+      'text': text,
+      'whatsappOnly': whatsappOnly,
+    });
+  }
+
+  Future<void> shareReportText(String text, {bool whatsappOnly = false}) async {
+    await _shareChannel.invokeMethod('shareText', {
+      'text': text,
+      'whatsappOnly': whatsappOnly,
+    });
   }
 
   // --- Settings ---

@@ -11,7 +11,7 @@ import {
   Search,
   Trash2,
 } from 'lucide-react';
-import api, { buildMediaUrl, downloadAuthenticatedFile, parseUtcDate } from '../api/client';
+import api, { buildMediaUrl, downloadAuthenticatedFile, formatDatePart, formatTimePart, parseUtcDate } from '../api/client';
 import ColumnSelector, { loadSavedColumns } from '../components/ColumnSelector';
 import PaginationBar from '../components/PaginationBar';
 import PlateHistoryModal, { getAccuracyBorderClass } from '../components/PlateHistoryModal';
@@ -27,6 +27,7 @@ export default function AnalysisPage() {
     status: 'all',
     trigger_tag: 'all',
     vehicle_type: 'all',
+    vehicle_brand: 'all',
     camera_type: '',
     date_from: '',
     date_to: '',
@@ -84,7 +85,7 @@ export default function AnalysisPage() {
     };
     window.addEventListener('edgegate:sync', onSync);
     return () => window.removeEventListener('edgegate:sync', onSync);
-  }, [filters.sort, filters.status, filters.trigger_tag, filters.vehicle_type, filters.camera_type]);
+  }, [filters.sort, filters.status, filters.trigger_tag, filters.vehicle_type, filters.vehicle_brand, filters.camera_type]);
 
   const handleExport = async (kind, exportAll = false) => {
     setActionErr('');
@@ -196,6 +197,7 @@ export default function AnalysisPage() {
       status: 'all',
       trigger_tag: 'all',
       vehicle_type: 'all',
+      vehicle_brand: 'all',
       camera_type: '',
       date_from: '',
       date_to: '',
@@ -392,6 +394,32 @@ export default function AnalysisPage() {
             <option value="Heavy Vehicle">Heavy Vehicle (Truck / Bus)</option>
           </select>
           <select
+            value={filters.vehicle_brand}
+            onChange={(e) => setFilters({ ...filters, vehicle_brand: e.target.value })}
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+          >
+            <option value="all">All Car Brands / Logos</option>
+            <option value="Maruti Suzuki">Maruti Suzuki</option>
+            <option value="Tata">Tata</option>
+            <option value="Hyundai">Hyundai</option>
+            <option value="Mahindra">Mahindra</option>
+            <option value="Kia">Kia</option>
+            <option value="Toyota">Toyota</option>
+            <option value="Honda">Honda</option>
+            <option value="BMW">BMW</option>
+            <option value="Mercedes-Benz">Mercedes-Benz</option>
+            <option value="Audi">Audi</option>
+            <option value="MG">MG</option>
+            <option value="Skoda">Skoda</option>
+            <option value="Volkswagen">Volkswagen</option>
+            <option value="Renault">Renault</option>
+            <option value="Nissan">Nissan</option>
+            <option value="Ford">Ford</option>
+            <option value="Jeep">Jeep</option>
+            <option value="BYD">BYD</option>
+            <option value="Unknown">Unidentified Brand</option>
+          </select>
+          <select
             value={filters.camera_type}
             onChange={(e) => setFilters({ ...filters, camera_type: e.target.value })}
             className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
@@ -507,6 +535,60 @@ export default function AnalysisPage() {
         </div>
       )}
 
+      {/* Society Vehicle Brand / Make Count Analytics */}
+      {summary?.society_brand_counts && Object.keys(summary.society_brand_counts).length > 0 && (
+        <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-bold uppercase tracking-wider text-amber-300">
+                Society Vehicle Brand Distribution (Unique Vehicles / Logos)
+              </h3>
+              <p className="text-[11px] text-slate-400">
+                Click any brand chip to filter logs &amp; reports (counts unique plates across scans &amp; registered fleet; hover for total gate entries)
+              </p>
+            </div>
+            {filters.vehicle_brand !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setFilters({ ...filters, vehicle_brand: 'all' })}
+                className="text-xs text-sky-300 hover:underline"
+              >
+                Show All Brands
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {Object.entries(summary.society_brand_counts).map(([brand, uniqueCount]) => {
+              const entryCount = summary.brand_breakdown?.[brand] || 0;
+              const active = filters.vehicle_brand === brand;
+              return (
+                <button
+                  key={brand}
+                  type="button"
+                  title={`${brand}: ${uniqueCount} unique vehicle(s) · ${entryCount} gate entry/exit log(s)`}
+                  onClick={() =>
+                    setFilters({
+                      ...filters,
+                      vehicle_brand: active ? 'all' : brand,
+                    })
+                  }
+                  className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                    active
+                      ? 'border-amber-400 bg-amber-500/20 text-amber-100'
+                      : 'border-slate-700 bg-slate-950/80 text-slate-200 hover:border-amber-500/45'
+                  }`}
+                >
+                  <span>{brand}</span>
+                  <span className="rounded-md bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-amber-300">
+                    {uniqueCount}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Results Table with compact customizable columns, bounded dual scroll & uncropped thumbnails */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/90 overflow-hidden">
         <div className="max-h-[65vh] overflow-auto">
@@ -568,22 +650,10 @@ export default function AnalysisPage() {
                       {cols.timestamp && (
                         <td className="px-1.5 py-1 text-slate-300 whitespace-nowrap">
                           <div className="font-semibold text-[11px] text-white">
-                            {tsValid
-                              ? tsObj.toLocaleDateString(undefined, {
-                                  month: 'short',
-                                  day: '2-digit',
-                                })
-                              : '—'}
+                            {tsValid ? formatDatePart(tsObj) : '—'}
                           </div>
                           <div className="font-mono text-[10px] text-emerald-300">
-                            {tsValid
-                              ? tsObj.toLocaleTimeString(undefined, {
-                                  hour: '2-digit',
-                                  minute: '2-digit',
-                                  second: '2-digit',
-                                  hour12: true,
-                                })
-                              : '—'}
+                            {tsValid ? formatTimePart(tsObj) : '—'}
                           </div>
                           <span className="inline-flex items-center gap-0.5 text-[10px] text-sky-400">
                             <Clock className="h-2.5 w-2.5" />
@@ -617,9 +687,17 @@ export default function AnalysisPage() {
                       )}
                       {cols.vehicle_type && (
                         <td className="px-1.5 py-1 whitespace-nowrap">
-                          <span className="inline-flex items-center rounded border border-slate-700 bg-slate-800/80 px-1.5 py-0 text-[10px] font-semibold text-sky-200">
-                            {row.vehicle_type || 'Unknown'}
-                          </span>
+                          <div className="flex flex-col items-start gap-0.5">
+                            <span className="inline-flex items-center rounded border border-slate-700 bg-slate-800/80 px-1.5 py-0 text-[10px] font-semibold text-sky-200">
+                              {row.vehicle_type || 'Unknown'}
+                            </span>
+                            {row.vehicle_brand && row.vehicle_brand !== 'Unknown' && (
+                              <span className="inline-flex items-center rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0 text-[9px] font-bold text-amber-200">
+                                {row.vehicle_brand}
+                                {row.vehicle_model ? ` · ${row.vehicle_model}` : ''}
+                              </span>
+                            )}
+                          </div>
                         </td>
                       )}
                       {cols.owner_name && (

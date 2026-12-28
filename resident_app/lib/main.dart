@@ -26,51 +26,101 @@ class EdgeGateResidentApp extends StatefulWidget {
   State<EdgeGateResidentApp> createState() => _EdgeGateResidentAppState();
 }
 
-class _EdgeGateResidentAppState extends State<EdgeGateResidentApp> {
+class _EdgeGateResidentAppState extends State<EdgeGateResidentApp> with WidgetsBindingObserver {
   late bool _loggedIn;
+  String _logoutNotice = '';
+  DateTime _lastActivity = DateTime.now();
+  DateTime? _pausedAt;
+  Timer? _idleTimer;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loggedIn = widget.api.hasToken;
+    _idleTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+      if (_loggedIn && DateTime.now().difference(_lastActivity) >= const Duration(minutes: 15)) {
+        _doLogout('Session locked after 15 minutes of inactivity.');
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _idleTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_loggedIn) return;
+    if (state == AppLifecycleState.paused) {
+      _pausedAt = DateTime.now();
+    } else if (state == AppLifecycleState.detached) {
+      _doLogout('Session ended when app closed.');
+    } else if (state == AppLifecycleState.resumed) {
+      final p = _pausedAt;
+      _pausedAt = null;
+      if (p != null && DateTime.now().difference(p) >= const Duration(minutes: 2)) {
+        _doLogout('Session locked after leaving app screen.');
+      }
+    }
+  }
+
+  Future<void> _doLogout([String notice = '']) async {
+    await widget.api.setToken(null);
+    if (mounted) {
+      setState(() {
+        _logoutNotice = notice;
+        _loggedIn = false;
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'EdgeGate Resident',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark(useMaterial3: true).copyWith(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF10B981),
-          brightness: Brightness.dark,
+    return Listener(
+      onPointerDown: (_) => _lastActivity = DateTime.now(),
+      child: MaterialApp(
+        title: 'EdgeGate Resident',
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData.dark(useMaterial3: true).copyWith(
+          colorScheme: ColorScheme.fromSeed(
+            seedColor: const Color(0xFF10B981),
+            brightness: Brightness.dark,
+          ),
+          scaffoldBackgroundColor: const Color(0xFF020617),
         ),
-        scaffoldBackgroundColor: const Color(0xFF020617),
+        home: _loggedIn
+            ? ResidentHomeScreen(
+                api: widget.api,
+                notifications: widget.notifications,
+                onLogout: () => _doLogout(''),
+              )
+            : ResidentLoginScreen(
+                api: widget.api,
+                logoutNotice: _logoutNotice,
+                onLoginSuccess: () => setState(() {
+                  _logoutNotice = '';
+                  _lastActivity = DateTime.now();
+                  _loggedIn = true;
+                }),
+              ),
       ),
-      home: _loggedIn
-          ? ResidentHomeScreen(
-              api: widget.api,
-              notifications: widget.notifications,
-              onLogout: () async {
-                await widget.api.setToken(null);
-                setState(() => _loggedIn = false);
-              },
-            )
-          : ResidentLoginScreen(
-              api: widget.api,
-              onLoginSuccess: () => setState(() => _loggedIn = true),
-            ),
     );
   }
 }
 
 class ResidentLoginScreen extends StatefulWidget {
   final ResidentApiService api;
+  final String logoutNotice;
   final VoidCallback onLoginSuccess;
 
   const ResidentLoginScreen({
     super.key,
     required this.api,
+    this.logoutNotice = '',
     required this.onLoginSuccess,
   });
 
@@ -82,6 +132,8 @@ class _ResidentLoginScreenState extends State<ResidentLoginScreen> {
   late final TextEditingController _serverCtrl;
   final _userCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
+  bool _isRemote = false;
+  bool _rememberMe = false;
   bool _loading = false;
   String? _error;
 
@@ -89,6 +141,12 @@ class _ResidentLoginScreenState extends State<ResidentLoginScreen> {
   void initState() {
     super.initState();
     _serverCtrl = TextEditingController(text: widget.api.serverUrl);
+    _isRemote = widget.api.serverUrl.startsWith('https://');
+    _rememberMe = widget.api.rememberMe;
+    if (_rememberMe) {
+      _userCtrl.text = widget.api.savedUsername;
+      _passCtrl.text = widget.api.savedPassword;
+    }
   }
 
   Future<void> _submit() async {
@@ -97,8 +155,15 @@ class _ResidentLoginScreenState extends State<ResidentLoginScreen> {
       _error = null;
     });
     try {
-      await widget.api.setServerUrl(_serverCtrl.text);
-      await widget.api.login(_userCtrl.text, _passCtrl.text);
+      await widget.api.setServerUrl(_serverCtrl.text, isRemotePreset: _isRemote);
+      try {
+        await widget.api.login(_userCtrl.text, _passCtrl.text);
+      } catch (_) {
+        await widget.api.autoResolveServerUrl();
+        _serverCtrl.text = widget.api.serverUrl;
+        await widget.api.login(_userCtrl.text, _passCtrl.text);
+      }
+      await widget.api.saveRememberedCredentials(_userCtrl.text.trim(), _passCtrl.text, _rememberMe);
       widget.onLoginSuccess();
     } catch (e) {
       setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
@@ -132,11 +197,37 @@ class _ResidentLoginScreenState extends State<ResidentLoginScreen> {
                       ),
                       const SizedBox(height: 6),
                       const Text(
-                        'Live Check-In & Check-Out Alerts for Your Vehicles',
+                        'Live Check-In & Check-Out Alerts Anywhere (Wi-Fi / Mobile Net)',
                         textAlign: TextAlign.center,
                         style: TextStyle(fontSize: 12, color: Colors.white60),
                       ),
-                      const SizedBox(height: 20),
+                      const SizedBox(height: 16),
+                      SegmentedButton<bool>(
+                        segments: const [
+                          ButtonSegment(value: false, icon: Icon(Icons.wifi, size: 15), label: Text('Gate Wi-Fi')),
+                          ButtonSegment(value: true, icon: Icon(Icons.public, size: 15), label: Text('Internet HTTPS')),
+                        ],
+                        selected: {_isRemote},
+                        onSelectionChanged: (sel) {
+                          setState(() {
+                            _isRemote = sel.first;
+                            _serverCtrl.text = _isRemote
+                                ? (widget.api.remoteUrl.isNotEmpty ? widget.api.remoteUrl : 'https://')
+                                : widget.api.localUrl;
+                          });
+                        },
+                      ),
+                      const SizedBox(height: 14),
+                      if (widget.logoutNotice.isNotEmpty && _error == null)
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 10),
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: Colors.amber.withValues(alpha: 0.15),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(widget.logoutNotice, style: const TextStyle(color: Colors.amber, fontSize: 12)),
+                        ),
                       if (_error != null)
                         Container(
                           margin: const EdgeInsets.only(bottom: 12),
@@ -149,9 +240,9 @@ class _ResidentLoginScreenState extends State<ResidentLoginScreen> {
                         ),
                       TextField(
                         controller: _serverCtrl,
-                        decoration: const InputDecoration(
-                          labelText: 'Gate Server URL (LAN or HTTPS)',
-                          border: OutlineInputBorder(),
+                        decoration: InputDecoration(
+                          labelText: _isRemote ? 'Remote HTTPS Internet URL' : 'Local Gate Wi-Fi URL',
+                          border: const OutlineInputBorder(),
                         ),
                       ),
                       const SizedBox(height: 12),
@@ -171,7 +262,14 @@ class _ResidentLoginScreenState extends State<ResidentLoginScreen> {
                           border: OutlineInputBorder(),
                         ),
                       ),
-                      const SizedBox(height: 18),
+                      CheckboxListTile(
+                        contentPadding: EdgeInsets.zero,
+                        dense: true,
+                        value: _rememberMe,
+                        onChanged: (v) => setState(() => _rememberMe = v ?? false),
+                        title: const Text('Remember Me (Autofill)', style: TextStyle(fontSize: 12)),
+                      ),
+                      const SizedBox(height: 12),
                       FilledButton(
                         onPressed: _loading ? null : _submit,
                         child: Text(_loading ? 'Signing in...' : 'Sign In'),
@@ -411,7 +509,7 @@ class _ResidentHomeScreenState extends State<ResidentHomeScreen> {
                         ),
                         const SizedBox(height: 8),
                         Text(
-                          '${log['camera_name']} · ${log['timestamp']} · $pct% Accuracy',
+                          '${log['camera_name']} · ${formatResidentDateTime(log['timestamp']?.toString())} · $pct% Accuracy',
                           style: const TextStyle(fontSize: 11, color: Colors.white70),
                         ),
                         const SizedBox(height: 8),

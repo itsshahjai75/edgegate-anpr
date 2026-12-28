@@ -8,7 +8,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import api, { buildMediaUrl, parseUtcDate } from '../api/client';
+import api, { buildMediaUrl, formatDateTime } from '../api/client';
 
 export function getAccuracyBorderClass(confidence) {
   const pct = (Number(confidence) || 0) * 100;
@@ -162,7 +162,7 @@ export default function PlateHistoryModal({ plateText, onClose, onMapResident })
                           <span className="text-xs text-slate-300 font-medium">{item.camera_name}</span>
                         </div>
                         <div className="text-xs text-slate-400">
-                          {parseUtcDate(item.timestamp).toLocaleString()} · Status: {item.scan_status} · Barrier:{' '}
+                          {formatDateTime(item.timestamp)} · Status: {item.scan_status} · Barrier:{' '}
                           <span className="text-slate-200 font-semibold">{item.barrier_action}</span>
                         </div>
                       </div>

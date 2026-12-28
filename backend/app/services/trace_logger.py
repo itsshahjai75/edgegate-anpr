@@ -1,15 +1,10 @@
-"""Dedicated standalone point-to-point diagnostic text logger.
-
-Writes millisecond-timestamped, human-readable trace logs to a separate
-`logs/edgegate_trace.log` file (outside the SQLite DB and media storage) so
-developers and support engineers can copy-paste full scan-to-barrier traces.
-"""
+"""Dedicated lightweight diagnostic text logger (keeps important events without slowing runtime)."""
 
 from __future__ import annotations
 
 import logging
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Optional
@@ -20,16 +15,8 @@ from app.config import LOGS_DIR, ensure_directories
 TRACE_LOG_FILENAME = "edgegate_trace.log"
 
 
-class _ImmediateFlushRotatingFileHandler(RotatingFileHandler):
-    """RotatingFileHandler that flushes immediately for crash/power-loss safety."""
-
-    def emit(self, record: logging.LogRecord) -> None:
-        super().emit(record)
-        self.flush()
-
-
 class TraceLoggerService:
-    """Thread-safe standalone trace logger for end-to-end ANPR & barrier diagnostics."""
+    """Thread-safe standalone trace logger for important ANPR, service, and barrier events."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -55,10 +42,11 @@ class TraceLoggerService:
                 pass
             self._logger.removeHandler(h)
 
-        handler = _ImmediateFlushRotatingFileHandler(
+        # Keep compact 2 MB x 3 rotating log files so log I/O never slows down the portal or disk
+        handler = RotatingFileHandler(
             filename=str(target),
-            maxBytes=10 * 1024 * 1024,
-            backupCount=14,
+            maxBytes=2 * 1024 * 1024,
+            backupCount=3,
             encoding="utf-8",
         )
         handler.setFormatter(logging.Formatter("%(message)s"))
@@ -83,7 +71,9 @@ class TraceLoggerService:
             prefix = f"{prefix} [{trace_id}]"
         line = f"{prefix} {message}"
         with self._lock:
-            self._ensure_handler()
+            target = self.log_file_path.resolve()
+            if self._configured_path != target or not self._logger.handlers:
+                self._ensure_handler()
             self._logger.info(line)
 
     def get_info(self) -> dict[str, Any]:
@@ -99,7 +89,7 @@ class TraceLoggerService:
                 "exists": exists,
                 "size_bytes": stat.st_size if stat else 0,
                 "updated_at": (
-                    datetime.fromtimestamp(stat.st_mtime).isoformat()
+                    datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
                     if stat
                     else None
                 ),

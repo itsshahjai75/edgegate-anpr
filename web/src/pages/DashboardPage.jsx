@@ -21,7 +21,7 @@ import {
   Signal,
   UserPlus,
 } from 'lucide-react';
-import api, { buildMediaUrl, downloadAuthenticatedFile, parseUtcDate } from '../api/client';
+import api, { buildMediaUrl, downloadAuthenticatedFile, formatDatePart, formatDateTime, formatTimePart, parseUtcDate } from '../api/client';
 import ColumnSelector, { loadSavedColumns } from '../components/ColumnSelector';
 import MapResidentModal from '../components/MapResidentModal';
 import PaginationBar from '../components/PaginationBar';
@@ -121,6 +121,8 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
             match_type: latest.match_type,
             detected_text: latest.detected_text,
             vehicle_type: latest.vehicle_type || 'Unknown',
+            vehicle_brand: latest.vehicle_brand || 'Unknown',
+            vehicle_model: latest.vehicle_model || null,
             matched_company: latest.matched_company,
             resident_id: latest.resident_id,
             member_name: latest.member_name,
@@ -297,10 +299,7 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex items-center gap-2 rounded-lg border border-emerald-500/35 bg-slate-900 px-3 py-1.5 text-xs font-mono text-emerald-300">
             <Clock className="h-3.5 w-3.5 text-emerald-400" />
-            <span>
-              {liveClock.toLocaleDateString(undefined, { month: 'short', day: '2-digit', year: 'numeric' })} ·{' '}
-              {liveClock.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true })}
-            </span>
+            <span>{formatDateTime(liveClock)}</span>
           </div>
           <button
             type="button"
@@ -751,22 +750,10 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
                       {cols.timestamp && (
                         <td className="px-2.5 py-2 whitespace-nowrap text-slate-200 w-px">
                           <div className="font-semibold text-xs text-white">
-                            {tsValid
-                              ? tsObj.toLocaleDateString(undefined, {
-                                  month: 'short',
-                                  day: '2-digit',
-                                })
-                              : '—'}
+                            {tsValid ? formatDatePart(tsObj) : '—'}
                           </div>
                           <div className="font-mono text-xs text-emerald-300">
-                            {tsValid
-                              ? tsObj.toLocaleTimeString(undefined, {
-                                  hour: '2-digit',
-                                  minute: '2-digit',
-                                  second: '2-digit',
-                                  hour12: true,
-                                })
-                              : '—'}
+                            {tsValid ? formatTimePart(tsObj) : '—'}
                           </div>
                           <span className="inline-flex items-center gap-0.5 text-[11px] text-sky-400">
                             <Clock className="h-3 w-3" />
@@ -815,9 +802,17 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
 
                       {cols.vehicle_type && (
                         <td className="px-2.5 py-2 whitespace-nowrap w-px">
-                          <span className="inline-flex items-center rounded border border-slate-700 bg-slate-800/80 px-2 py-0.5 text-xs font-semibold text-sky-200">
-                            {scan.vehicle_type || 'Unknown'}
-                          </span>
+                          <div className="flex flex-col items-start gap-1">
+                            <span className="inline-flex items-center rounded border border-slate-700 bg-slate-800/80 px-2 py-0.5 text-xs font-semibold text-sky-200">
+                              {scan.vehicle_type || 'Unknown'}
+                            </span>
+                            {scan.vehicle_brand && scan.vehicle_brand !== 'Unknown' && (
+                              <span className="inline-flex items-center rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
+                                {scan.vehicle_brand}
+                                {scan.vehicle_model ? ` · ${scan.vehicle_model}` : ''}
+                              </span>
+                            )}
+                          </div>
                         </td>
                       )}
 

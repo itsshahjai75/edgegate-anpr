@@ -253,11 +253,11 @@ class PlateRecognizer:
         """Normalize crop resolution and return (prepared_bgr, total_scale, pad_px)."""
         h, w = crop_bgr.shape[:2]
         total_scale = 1.0
-        if w > 960:
-            scale = 960.0 / float(w)
+        if w > 1280:
+            scale = 1280.0 / float(w)
             crop_bgr = cv2.resize(
                 crop_bgr,
-                (960, max(1, int(h * scale))),
+                (1280, max(1, int(h * scale))),
                 interpolation=cv2.INTER_AREA,
             )
             total_scale *= scale
@@ -271,9 +271,9 @@ class PlateRecognizer:
                 interpolation=cv2.INTER_CUBIC,
             )
             total_scale *= scale
-        # Gentle de-blur sharpening on soft CCTV crops before OCR
+        # Gentle de-blur sharpening only on notably soft CCTV crops before OCR
         gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-        if float(cv2.Laplacian(gray, cv2.CV_32F).var()) < 130.0:
+        if float(cv2.Laplacian(gray, cv2.CV_32F).var()) < 110.0:
             blur = cv2.GaussianBlur(crop_bgr, (0, 0), 1.2)
             crop_bgr = cv2.addWeighted(crop_bgr, 1.38, blur, -0.38, 0)
         pad_px = 12
@@ -366,11 +366,11 @@ class PlateRecognizer:
         if not boxes:
             boxes = self._detect_plate_boxes_cv(image_bgr)
 
-        # Keep candidate count ultra-tight (1 localized box + 1 fallback at most) for <1s response
+        # Try top 2 localized contours + full ROI + lower-center 2x focus crop when needed
         candidate_regions: list[tuple[list[int], np.ndarray]] = []
         full_area = max(1, w * h)
         covers_most = False
-        for box in boxes[:1]:
+        for box in boxes[:2]:
             x1, y1, x2, y2 = box
             box_area = max(1, (x2 - x1) * (y2 - y1))
             if box_area / full_area >= 0.45:
@@ -380,15 +380,21 @@ class PlateRecognizer:
                 candidate_regions.append((box, crop))
         if not candidate_regions or not covers_most:
             candidate_regions.append(([0, 0, w, h], image_bgr))
+        if w >= 360 and h >= 200:
+            zx1, zy1 = int(w * 0.12), int(h * 0.20)
+            zx2, zy2 = int(w * 0.88), int(h * 0.94)
+            zcrop = image_bgr[zy1:zy2, zx1:zx2]
+            if zcrop.size > 0:
+                candidate_regions.append(([zx1, zy1, zx2, zy2], zcrop))
 
         candidates: list[dict[str, Any]] = []
         best: Optional[dict[str, Any]] = None
 
-        for box, crop in candidate_regions:
+        for idx, (box, crop) in enumerate(candidate_regions):
             ocr_lines = self._run_paddle_ocr(crop)
-            # If raw pass found nothing or low confidence, run night/blur enhanced pass
+            # Run night/blur enhanced pass on top 2 regions if raw pass missed or scored below 0.72
             max_raw_score = max((float(s) for _, s, _ in ocr_lines), default=0.0)
-            if not ocr_lines or max_raw_score < 0.72:
+            if idx < 2 and (not ocr_lines or max_raw_score < 0.72):
                 enhanced_crop = self._enhance_for_night_and_blur(crop, force_night=not ocr_lines)
                 enhanced_lines = self._run_paddle_ocr(enhanced_crop)
                 if enhanced_lines:

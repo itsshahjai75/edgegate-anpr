@@ -1,15 +1,20 @@
 import React, { useState } from 'react';
-import { Globe, Lock, Server, Shield } from 'lucide-react';
+import { Eye, EyeOff, Globe, Lock, Server, Shield } from 'lucide-react';
 import api, {
   getSavedServerUrl,
+  loadRememberedCredentials,
+  saveRememberedCredentials,
   setAuthSession,
   setSavedServerUrl,
 } from '../api/client';
 import { BUILD_DATE, WEB_VERSION } from '../version';
 
-export default function LoginPage({ onLoginSuccess, onServerUrlChanged }) {
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
+export default function LoginPage({ onLoginSuccess, onServerUrlChanged, logoutNotice = '' }) {
+  const initialRemember = loadRememberedCredentials();
+  const [username, setUsername] = useState(initialRemember.username);
+  const [password, setPassword] = useState(initialRemember.password);
+  const [rememberMe, setRememberMe] = useState(initialRemember.remember);
+  const [showPassword, setShowPassword] = useState(false);
   const [serverUrl, setServerUrl] = useState(getSavedServerUrl());
   const [showServerConfig, setShowServerConfig] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -22,6 +27,7 @@ export default function LoginPage({ onLoginSuccess, onServerUrlChanged }) {
     try {
       setSavedServerUrl(serverUrl);
       const res = await api.post('/api/auth/login', { username, password });
+      saveRememberedCredentials(username, password, rememberMe);
       setAuthSession(res.data.access_token, res.data.user);
       onLoginSuccess(res.data.user);
     } catch (err) {
@@ -54,6 +60,12 @@ export default function LoginPage({ onLoginSuccess, onServerUrlChanged }) {
           </div>
         </div>
 
+        {logoutNotice && !error && (
+          <div className="mb-4 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+            {logoutNotice}
+          </div>
+        )}
+
         {error && (
           <div className="mb-4 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-sm text-rose-200">
             {error}
@@ -67,6 +79,8 @@ export default function LoginPage({ onLoginSuccess, onServerUrlChanged }) {
             </label>
             <input
               type="text"
+              name="username"
+              autoComplete="username"
               required
               autoFocus
               value={username}
@@ -80,14 +94,43 @@ export default function LoginPage({ onLoginSuccess, onServerUrlChanged }) {
             <label className="block text-xs font-medium text-slate-300 mb-1.5">
               Password
             </label>
-            <input
-              type="password"
-              required
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-emerald-500 focus:outline-none"
-            />
+            <div className="relative">
+              <input
+                type={showPassword ? 'text' : 'password'}
+                name="password"
+                autoComplete="current-password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2.5 pr-10 text-sm text-white focus:border-emerald-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((v) => !v)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+              >
+                {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between text-xs">
+            <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={rememberMe}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setRememberMe(next);
+                  if (!next) saveRememberedCredentials('', '', false);
+                }}
+                className="rounded border-slate-600 bg-slate-950 text-emerald-500"
+              />
+              Remember Me (Autofill ID &amp; Password)
+            </label>
+            <span className="text-[11px] text-slate-500">Auto-lock: 15m idle</span>
           </div>
 
           <button

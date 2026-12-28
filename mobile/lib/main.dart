@@ -26,7 +26,7 @@ class EdgeGateApp extends StatefulWidget {
   State<EdgeGateApp> createState() => _EdgeGateAppState();
 }
 
-class _EdgeGateAppState extends State<EdgeGateApp> {
+class _EdgeGateAppState extends State<EdgeGateApp> with WidgetsBindingObserver {
   final ApiService _api = ApiService();
   late final WsService _ws = WsService(_api);
   final NotificationService _notifications = NotificationService();
@@ -35,6 +35,10 @@ class _EdgeGateAppState extends State<EdgeGateApp> {
   int _tabIndex = 0;
   int _syncRevision = 0;
   bool _wsConnected = false;
+  String _logoutNotice = '';
+  DateTime _lastInteraction = DateTime.now();
+  DateTime? _pausedAt;
+  Timer? _idleTimer;
   final Map<int, String> _barrierStatuses = {};
   final List<ScanEventModel> _liveScans = [];
   StreamSubscription<Map<String, dynamic>>? _wsSub;
@@ -43,15 +47,48 @@ class _EdgeGateAppState extends State<EdgeGateApp> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _idleTimer = Timer.periodic(const Duration(seconds: 20), (_) => _checkInactivity());
     _bootstrap();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _idleTimer?.cancel();
     _wsSub?.cancel();
     _connSub?.cancel();
     _ws.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_boot != AppBootState.ready) return;
+    if (state == AppLifecycleState.paused) {
+      _pausedAt = DateTime.now();
+    } else if (state == AppLifecycleState.detached) {
+      _logout(notice: 'Session closed when app exited.');
+    } else if (state == AppLifecycleState.resumed) {
+      final paused = _pausedAt;
+      _pausedAt = null;
+      if (paused != null && DateTime.now().difference(paused) >= const Duration(minutes: 2)) {
+        _logout(notice: 'Session locked after leaving app screen.');
+      } else {
+        _checkInactivity();
+      }
+    }
+  }
+
+  void _bumpActivity() {
+    _lastInteraction = DateTime.now();
+  }
+
+  void _checkInactivity() {
+    if (_boot != AppBootState.ready) return;
+    if (DateTime.now().difference(_lastInteraction) >= const Duration(minutes: 15)) {
+      _logout(notice: 'Auto-logged out after 15 minutes of inactivity.');
+    }
   }
 
   Future<void> _bootstrap() async {
@@ -164,10 +201,15 @@ class _EdgeGateAppState extends State<EdgeGateApp> {
     }
   }
 
-  Future<void> _logout() async {
+  Future<void> _logout({String notice = ''}) async {
     _ws.stop();
     await _api.clearToken();
-    if (mounted) setState(() => _boot = AppBootState.login);
+    if (mounted) {
+      setState(() {
+        _logoutNotice = notice;
+        _boot = AppBootState.login;
+      });
+    }
   }
 
   @override
@@ -196,7 +238,12 @@ class _EdgeGateAppState extends State<EdgeGateApp> {
       case AppBootState.login:
         home = LoginScreen(
           api: _api,
-          onLoginSuccess: _checkServerState,
+          logoutNotice: _logoutNotice,
+          onLoginSuccess: () {
+            _logoutNotice = '';
+            _lastInteraction = DateTime.now();
+            _checkServerState();
+          },
           onServerSwitched: _checkServerState,
         );
         break;
@@ -258,11 +305,15 @@ class _EdgeGateAppState extends State<EdgeGateApp> {
         break;
     }
 
-    return MaterialApp(
-      title: 'EdgeGate ANPR',
-      debugShowCheckedModeBanner: false,
-      theme: theme,
-      home: home,
+    return Listener(
+      onPointerDown: (_) => _bumpActivity(),
+      onPointerMove: (_) => _bumpActivity(),
+      child: MaterialApp(
+        title: 'EdgeGate ANPR',
+        debugShowCheckedModeBanner: false,
+        theme: theme,
+        home: home,
+      ),
     );
   }
 }

@@ -14,6 +14,7 @@ from app.config import SNAPSHOTS_DIR
 from app.database import get_db
 from app.models import ResidentProfile, ScanLog, User, Vehicle
 from app.security import get_current_user, get_current_user_media
+from app.services.ws_hub import to_iso_utc
 
 
 router = APIRouter(prefix="/api/resident", tags=["Resident App"])
@@ -95,7 +96,7 @@ def list_resident_logs(
     return [
         {
             "id": r.id,
-            "timestamp": r.timestamp.isoformat(),
+            "timestamp": to_iso_utc(r.timestamp),
             "camera_name": r.camera_name,
             "camera_type": r.camera_type,
             "event_type": "CHECK_OUT" if r.camera_type == "EXIT" else "CHECK_IN",

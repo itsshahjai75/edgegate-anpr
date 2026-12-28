@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 import psutil
 from fastapi import APIRouter, Depends
@@ -33,6 +33,7 @@ router = APIRouter(tags=["Health"])
 
 class ServiceToggleRequest(BaseModel):
     enabled: Optional[bool] = None
+    action: Optional[Literal["start", "stop", "pause", "resume"]] = None
     reason: Optional[str] = Field(default="", max_length=200)
 
 
@@ -104,9 +105,22 @@ def trigger_fresh_restart(current_user: User = Depends(get_current_user)) -> dic
     )
 
 
+@router.get("/api/system/runtime", dependencies=[Depends(get_current_user)])
+def get_system_runtime_status() -> dict:
+    """Return service start/pause/stop state, uptime, last restarted, and last cache-cleared timestamps."""
+    return {
+        "port": settings.PORT,
+        "lan_ip": get_lan_ip(),
+        "version": settings.APP_VERSION,
+        "build_date": settings.BUILD_DATE,
+        **get_service_status(),
+        **maintenance_scheduler.get_status(),
+    }
+
+
 @router.get("/api/system/service", dependencies=[Depends(get_current_user)])
 def read_service_status() -> dict:
-    """Return current Master EdgeGate Service active/paused state."""
+    """Return current Master EdgeGate Service active/paused/stopped state."""
     return get_service_status()
 
 
@@ -115,14 +129,35 @@ def toggle_service_status(
     payload: Optional[ServiceToggleRequest] = None,
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    """Enable or pause the entire EdgeGate service in 1 click without uninstalling."""
+    """Start, Stop, Pause, or Resume the entire EdgeGate service in 1 click without uninstalling."""
     req = payload or ServiceToggleRequest()
-    target = (not is_service_enabled()) if req.enabled is None else bool(req.enabled)
+    if req.action in ("start", "resume"):
+        target = True
+        state = "ACTIVE"
+    elif req.action == "stop":
+        target = False
+        state = "STOPPED"
+    elif req.action == "pause":
+        target = False
+        state = "PAUSED"
+    else:
+        target = (not is_service_enabled()) if req.enabled is None else bool(req.enabled)
+        state = "ACTIVE" if target else "PAUSED"
     return set_service_enabled(
         target,
+        state=state,
         reason=req.reason or "",
         actor_user_id=current_user.id,
         actor_username=current_user.username,
+    )
+
+
+@router.post("/api/system/cache/clear")
+def clear_system_caches(current_user: User = Depends(get_current_user)) -> dict:
+    """Clear backend memory/frame caches immediately and record last_cache_cleared_at."""
+    return maintenance_scheduler.clear_caches_now(
+        actor_username=current_user.username,
+        actor_user_id=current_user.id,
     )
 
 

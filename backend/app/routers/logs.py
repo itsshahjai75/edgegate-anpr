@@ -12,6 +12,8 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import AuditLog
 from app.security import get_current_user
+from app.services.maintenance_scheduler import maintenance_scheduler
+from app.services.service_control import get_service_status
 from app.services.trace_logger import trace_logger
 from app.services.ws_hub import to_iso_utc
 
@@ -78,15 +80,20 @@ def query_system_logs(
 
     if source in ("all", "trace"):
         raw_lines = trace_logger.read_tail(2000)
+        last_dt_utc = datetime.now(timezone.utc)
         for idx, line in enumerate(raw_lines):
             m = TRACE_LINE_RE.match(line)
             if m:
-                ts_str = m.group("ts")
-                try:
-                    dt_local = datetime.strptime(ts_str.split(".")[0], "%Y-%m-%d %H:%M:%S")
-                    dt_utc = dt_local.astimezone(timezone.utc)
-                except ValueError:
-                    dt_utc = datetime.now(timezone.utc)
+                ts_str = m.group("ts").strip()
+                dt_utc = last_dt_utc
+                for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+                    try:
+                        dt_local = datetime.strptime(ts_str, fmt)
+                        dt_utc = dt_local.astimezone(timezone.utc)
+                        last_dt_utc = dt_utc
+                        break
+                    except ValueError:
+                        continue
                 entries.append(
                     {
                         "id": f"trace-{idx}",
@@ -104,7 +111,7 @@ def query_system_logs(
                     {
                         "id": f"trace-{idx}",
                         "source": "TRACE",
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "timestamp": last_dt_utc.isoformat(),
                         "level": "INFO",
                         "category": "SYSTEM",
                         "trace_id": None,
@@ -169,7 +176,7 @@ def query_system_logs(
                     continue
         filtered.append(e)
 
-    reverse_sort = sort != "oldest"
+    reverse_sort = sort not in ("oldest", "asc")
     filtered.sort(key=lambda item: item["timestamp"], reverse=reverse_sort)
 
     total = len(filtered)
@@ -178,4 +185,8 @@ def query_system_logs(
         "total": total,
         "categories": categories_seen,
         "items": sliced,
+        "runtime": {
+            **get_service_status(),
+            **maintenance_scheduler.get_status(),
+        },
     }

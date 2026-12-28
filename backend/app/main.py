@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sys
 import threading
+
+for _noisy in ("httpx", "httpcore", "uvicorn.access", "sqlalchemy.engine"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 from contextlib import asynccontextmanager
 from pathlib import Path
 

@@ -18,7 +18,7 @@ import {
   ShieldCheck,
   Wifi,
 } from 'lucide-react';
-import api, { buildMediaUrl, clearBrowserCachesAndCookies, downloadAuthenticatedFile, parseUtcDate } from '../api/client';
+import api, { buildMediaUrl, clearBrowserCachesAndCookies, downloadAuthenticatedFile, formatDateTime } from '../api/client';
 import { BUILD_DATE, WEB_VERSION } from '../version';
 
 export default function SettingsPage({ wsConnected, serviceStatus, onToggleService }) {
@@ -49,6 +49,7 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
   const [tunnel, setTunnel] = useState(null);
   const [tunnelHost, setTunnelHost] = useState('');
   const [tunnelToken, setTunnelToken] = useState('');
+  const [tunnelBusy, setTunnelBusy] = useState('');
   const [traceLogs, setTraceLogs] = useState({ log_file: '', size_bytes: 0, lines: [] });
   const [retention, setRetention] = useState(null);
   const [licenseInfo, setLicenseInfo] = useState(null);
@@ -163,6 +164,41 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
       setStatusMsg('Edge system settings saved.');
     } catch (err) {
       setErrorMsg(err.response?.data?.detail || 'Failed to update settings.');
+    }
+  };
+
+  const handleInstallCloudflared = async () => {
+    setTunnelBusy('install');
+    setStatusMsg('');
+    setErrorMsg('');
+    try {
+      const res = await api.post('/api/tunnel/install');
+      setTunnel(res.data);
+      setStatusMsg('Official cloudflared installed! You can now start an Instant Internet URL or Permanent Domain Tunnel.');
+    } catch (err) {
+      setErrorMsg(err.response?.data?.detail || 'Failed to install cloudflared.');
+    } finally {
+      setTunnelBusy('');
+    }
+  };
+
+  const handleQuickTunnel = async () => {
+    setTunnelBusy('quick');
+    setStatusMsg('');
+    setErrorMsg('');
+    try {
+      const res = await api.post('/api/tunnel/quick-start');
+      setTunnel(res.data);
+      if (res.data?.active_url) setTunnelHost(res.data.active_url);
+      setStatusMsg(
+        res.data?.active_url
+          ? `Instant Internet URL live: ${res.data.active_url} (Copy & paste into Guard/Member apps!)`
+          : 'Quick tunnel started — click Refresh if URL is still registering.'
+      );
+    } catch (err) {
+      setErrorMsg(err.response?.data?.detail || 'Quick tunnel failed to start.');
+    } finally {
+      setTunnelBusy('');
     }
   };
 
@@ -573,7 +609,7 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
               </select>
               <div className="text-[11px] font-mono text-slate-300">
                 {netInfo?.maintenance?.next_restart_at
-                  ? `Next Restart: ${parseUtcDate(netInfo.maintenance.next_restart_at).toLocaleTimeString()}`
+                  ? `Next Restart: ${formatDateTime(netInfo.maintenance.next_restart_at)}`
                   : 'Next Restart: On Schedule'}
               </div>
             </div>
@@ -670,7 +706,7 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-white flex items-center gap-2">
                 <Globe className="h-4 w-4 text-sky-400" />
-                Cloudflare Tunnel (Secure Remote HTTPS)
+                Internet Access Anywhere (Guard &amp; Member Apps)
               </h3>
               <span
                 className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
@@ -679,59 +715,130 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
                     : 'bg-slate-800 text-slate-400'
                 }`}
               >
-                {tunnel?.running ? 'CONNECTED' : tunnel?.installed ? 'STOPPED' : 'BINARY NOT INSTALLED'}
+                {tunnel?.running ? 'CONNECTED' : tunnel?.installed ? 'STOPPED' : 'NOT INSTALLED'}
               </span>
             </div>
             <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
               <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-              Zero port-forwarding · Routes strictly to {tunnel?.local_target || 'http://127.0.0.1:18472'} · Token stored locally &amp; passed via env
+              Access Web Console, Guard App &amp; Member App from 4G/5G Mobile Data anywhere without router port-forwarding.
             </p>
-            <div>
-              <label className="block text-xs text-slate-300 mb-1">Public HTTPS Hostname (for reference / Android)</label>
-              <input
-                type="text"
-                value={tunnelHost}
-                onChange={(e) => setTunnelHost(e.target.value)}
-                placeholder="https://gate.yourdomain.com"
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-slate-300 mb-1">
-                Tunnel Token {tunnel?.has_token ? `(Saved: ${tunnel.masked_token})` : '(from Cloudflare Zero Trust)'}
-              </label>
-              <input
-                type="password"
-                value={tunnelToken}
-                onChange={(e) => setTunnelToken(e.target.value)}
-                placeholder={tunnel?.has_token ? 'Leave blank to keep saved token' : 'Paste Cloudflare tunnel token'}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
-              />
-            </div>
-            {tunnel?.last_error && (
-              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
-                {tunnel.last_error}
+
+            {!tunnel?.installed && (
+              <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs text-amber-200">
+                  Cloudflare Tunnel binary is not installed on this server yet.
+                </span>
+                <button
+                  type="button"
+                  disabled={tunnelBusy !== ''}
+                  onClick={handleInstallCloudflared}
+                  className="rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 px-3 py-1.5 text-xs font-bold text-slate-950"
+                >
+                  {tunnelBusy === 'install' ? 'Downloading...' : '1-Click Auto-Install Tunnel'}
+                </button>
               </div>
             )}
+
+            {(tunnel?.quick_url || tunnel?.active_url) && (
+              <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[10px] uppercase tracking-wider text-emerald-300 font-bold">
+                    Public Internet URL (Use in Guard &amp; Member Apps Anywhere)
+                  </div>
+                  <div className="text-xs font-mono text-white truncate">
+                    {tunnel.quick_url || tunnel.active_url}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const url = tunnel.quick_url || tunnel.active_url;
+                    try {
+                      await navigator.clipboard.writeText(url);
+                      setStatusMsg(`Copied Remote HTTPS URL: ${url}`);
+                    } catch {
+                      setStatusMsg(`Remote HTTPS URL: ${url}`);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/50 bg-emerald-500/20 px-2.5 py-1 text-xs font-semibold text-emerald-200"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Copy URL
+                </button>
+              </div>
+            )}
+
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={() => saveTunnelConfig(undefined)}
-                className="rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-white"
+                disabled={!tunnel?.installed || tunnelBusy !== ''}
+                onClick={handleQuickTunnel}
+                className="rounded-lg border border-emerald-500/50 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-emerald-200"
               >
-                Save Tunnel Config
+                {tunnelBusy === 'quick' ? 'Starting Quick URL...' : 'Start Instant Internet URL (Zero Config)'}
               </button>
-              <button
-                type="button"
-                onClick={() => saveTunnelConfig(!tunnel?.running)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
-                  tunnel?.running
-                    ? 'bg-rose-500/20 text-rose-200 border border-rose-500/40'
-                    : 'bg-sky-500 hover:bg-sky-400 text-slate-950'
-                }`}
-              >
-                {tunnel?.running ? 'Stop Tunnel' : 'Save & Start Tunnel'}
-              </button>
+              {tunnel?.running && (
+                <button
+                  type="button"
+                  onClick={() => saveTunnelConfig(false)}
+                  className="rounded-lg bg-rose-500/20 text-rose-200 border border-rose-500/40 px-3 py-1.5 text-xs font-semibold"
+                >
+                  Stop Internet Tunnel
+                </button>
+              )}
+            </div>
+
+            <div className="pt-2 border-t border-slate-800 space-y-2.5">
+              <div className="text-[11px] font-semibold text-slate-300">
+                Or Permanent Custom Domain (Recommended for Fixed Gate URL)
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">Public HTTPS Hostname (for reference / Android)</label>
+                <input
+                  type="text"
+                  value={tunnelHost}
+                  onChange={(e) => setTunnelHost(e.target.value)}
+                  placeholder="https://gate.yourdomain.com"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">
+                  Tunnel Token {tunnel?.has_token ? `(Saved: ${tunnel.masked_token})` : '(from Cloudflare Zero Trust)'}
+                </label>
+                <input
+                  type="password"
+                  value={tunnelToken}
+                  onChange={(e) => setTunnelToken(e.target.value)}
+                  placeholder={tunnel?.has_token ? 'Leave blank to keep saved token' : 'Paste Cloudflare tunnel token'}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white"
+                />
+              </div>
+              {tunnel?.last_error && (
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
+                  {tunnel.last_error}
+                </div>
+              )}
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => saveTunnelConfig(undefined)}
+                  className="rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-white"
+                >
+                  Save Tunnel Config
+                </button>
+                <button
+                  type="button"
+                  onClick={() => saveTunnelConfig(!tunnel?.running)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                    tunnel?.running
+                      ? 'bg-rose-500/20 text-rose-200 border border-rose-500/40'
+                      : 'bg-sky-500 hover:bg-sky-400 text-slate-950'
+                  }`}
+                >
+                  {tunnel?.running ? 'Stop Tunnel' : 'Save & Start Custom Domain'}
+                </button>
+              </div>
             </div>
           </div>
 

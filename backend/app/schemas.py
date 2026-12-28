@@ -149,6 +149,8 @@ class VehicleBase(BaseModel):
     email: Optional[str] = Field(default=None, max_length=160)
     company_name: Optional[str] = Field(default=None, max_length=120)
     vehicle_type: Optional[str] = Field(default="Car", max_length=48)
+    vehicle_brand: Optional[str] = Field(default=None, max_length=64)
+    vehicle_model: Optional[str] = Field(default=None, max_length=64)
     is_member: bool = True
     notes: Optional[str] = None
     is_active: bool = True
@@ -175,6 +177,8 @@ class VehicleUpdate(BaseModel):
     email: Optional[str] = Field(default=None, max_length=160)
     company_name: Optional[str] = Field(default=None, max_length=120)
     vehicle_type: Optional[str] = Field(default=None, max_length=48)
+    vehicle_brand: Optional[str] = Field(default=None, max_length=64)
+    vehicle_model: Optional[str] = Field(default=None, max_length=64)
     is_member: Optional[bool] = None
     notes: Optional[str] = None
     is_active: Optional[bool] = None
@@ -202,6 +206,8 @@ class VehicleOut(BaseModel):
     email: Optional[str] = None
     company_name: Optional[str] = None
     vehicle_type: Optional[str] = None
+    vehicle_brand: Optional[str] = None
+    vehicle_model: Optional[str] = None
     is_member: bool = True
     plate_syntax_valid: bool = True
     notes: Optional[str] = None
@@ -213,6 +219,8 @@ class VehicleOut(BaseModel):
 class MapPlateToResidentRequest(BaseModel):
     plate_number: str = Field(..., min_length=2, max_length=32)
     vehicle_type: str = Field(default="Car", max_length=48)
+    vehicle_brand: Optional[str] = Field(default=None, max_length=64)
+    vehicle_model: Optional[str] = Field(default=None, max_length=64)
     resident_id: Optional[int] = None
     # Optional inline new resident creation
     name: Optional[str] = Field(default=None, max_length=120)

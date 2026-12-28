@@ -19,13 +19,14 @@ from app.database import SessionLocal
 from app.models import Camera, Company, ResidentProfile, ScanLog, SystemSetting, Vehicle
 from app.services.alert_dispatcher import alert_dispatcher
 from app.services.barrier_controller import barrier_controller
+from app.services.brand_recognizer import brand_recognizer
 from app.services.logo_matcher import logo_matcher, parse_embedding_json
 from app.services.motion_detector import crop_normalized_roi
 from app.services.plate_recognizer import plate_recognizer
 from app.services.service_control import is_service_enabled
 from app.services.trace_logger import trace_logger
 from app.services.vehicle_classifier import classify_vehicle_type
-from app.services.ws_hub import iso_utc_now, ws_hub
+from app.services.ws_hub import iso_utc_now, to_iso_utc, ws_hub
 
 
 def classify_verification_tier(confidence: float) -> tuple[str, bool]:
@@ -83,7 +84,7 @@ class ScanProcessor:
                     return True, round(cooldown_seconds - (now - last_f), 2)
             else:
                 last_e = self._empty_cooldowns.get(camera_id)
-                empty_cd = min(1.5, float(cooldown_seconds))
+                empty_cd = min(0.5, float(cooldown_seconds))
                 if last_e is not None and (now - last_e) < empty_cd:
                     return True, round(empty_cd - (now - last_e), 2)
         return False, 0.0
@@ -415,12 +416,6 @@ class ScanProcessor:
             )
             if in_cd:
                 barrier_state = barrier_controller.get_state(camera.id)
-                trace_logger.log(
-                    "SCAN_COOLDOWN",
-                    f"Cam#{camera.id} ({camera.name}) source={source_label} "
-                    f"COOLDOWN_BLOCKED remaining={remaining}s",
-                    trace_id=trace_id,
-                )
                 return {
                     "cooldown_blocked": True,
                     "cooldown_remaining_seconds": remaining,
@@ -437,14 +432,6 @@ class ScanProcessor:
                     "scan_log_id": None,
                     "snapshot_url": None,
                 }
-
-        h_frame, w_frame = frame_bgr.shape[:2]
-        trace_logger.log(
-            "SCAN_START",
-            f"STAGE 1/6 [INPUT] Cam#{camera.id} ({camera.name}) type={cam_type} "
-            f"source={source_label} resolution={w_frame}x{h_frame}",
-            trace_id=trace_id,
-        )
 
         ws_hub.broadcast_threadsafe(
             "scan_status",
@@ -471,25 +458,20 @@ class ScanProcessor:
             vehicle_only_mode = self._load_vehicle_only_mode(db)
             company_templates = self._load_company_templates(db) if windshield_enabled else []
 
-            # Fast pre-OCR vehicle & plate gate on live motion triggers: skips walking humans & empty/far motion in <15ms
+            # Skip only completely flat/blank ROI frames (e.g. lens covered or solid black/white frame)
+            # Never reject via brittle Canny pre-checks before PaddleOCR gets a chance to read night/angled plates!
             if (
-                source_label == "ROI_MOTION_TRIGGER"
-                and vehicle_only_mode
-                and not company_templates
-                and not plate_recognizer.has_plate_candidate(plate_crop_region)
+                source_label in ("ROI_MOTION_TRIGGER", "HEARTBEAT_SCAN")
+                and plate_crop_region is not None
+                and plate_crop_region.size > 0
+                and float(np.std(plate_crop_region)) < 5.0
             ):
                 self._mark_cooldown(
                     camera.id,
                     gate_name=camera.gate_name,
-                    cooldown_seconds=min(2, max(1, camera.cooldown_seconds)),
-                    frame_sig=frame_sig,
+                    cooldown_seconds=min(1, max(1, camera.cooldown_seconds)),
                 )
                 barrier_state = barrier_controller.get_state(camera.id)
-                trace_logger.log(
-                    "SKIP_NON_VEHICLE",
-                    f"Cam#{camera.id} ({camera.name}) skipped non-vehicle/human ROI motion pre-OCR",
-                    trace_id=trace_id,
-                )
                 return {
                     "cooldown_blocked": False,
                     "skipped_non_vehicle": True,
@@ -578,34 +560,33 @@ class ScanProcessor:
                 )
             logo_ms = round((time.perf_counter() - t_logo0) * 1000.0, 2)
 
-            # Vehicle-only filter on live ROI motion triggers:
-            # Skip empty frames, pedestrians, and noisy false OSD/glare reads (no digits or <25% conf when unregistered)
+            # Vehicle-only filter on live ROI motion/heartbeat triggers:
+            # Skip empty frames, pedestrians, and noisy glare reads (too short or very low conf when unregistered)
             plate_has_digits = bool(plate_res.plate_text and any(c.isdigit() for c in plate_res.plate_text))
             plausible_plate = (
                 plate_res.detected
                 and (
                     plate_res.plate_text in plate_map
-                    or (len(plate_res.plate_text) >= 5 and plate_has_digits and float(plate_res.confidence or 0.0) >= 0.25)
+                    or (
+                        len(plate_res.plate_text) >= 4
+                        and (plate_has_digits or float(plate_res.confidence or 0.0) >= 0.45)
+                        and float(plate_res.confidence or 0.0) >= 0.22
+                    )
                 )
             )
             if (
-                source_label == "ROI_MOTION_TRIGGER"
+                source_label in ("ROI_MOTION_TRIGGER", "HEARTBEAT_SCAN")
                 and vehicle_only_mode
                 and not plausible_plate
                 and not logo_res.matched
             ):
+                # Short 0.5s throttle only (never block frame_sig for 3s) so entering cars are retried smoothly
                 self._mark_cooldown(
                     camera.id,
                     gate_name=camera.gate_name,
-                    cooldown_seconds=min(2, max(1, camera.cooldown_seconds)),
-                    frame_sig=frame_sig,
+                    cooldown_seconds=1,
                 )
                 barrier_state = barrier_controller.get_state(camera.id)
-                trace_logger.log(
-                    "SKIP_NON_VEHICLE",
-                    f"Cam#{camera.id} ({camera.name}) ignored non-vehicle/unreadable ROI motion (vehicle_only_mode=True)",
-                    trace_id=trace_id,
-                )
                 return {
                     "cooldown_blocked": False,
                     "skipped_non_vehicle": True,
@@ -787,6 +768,30 @@ class ScanProcessor:
                 full_bbox,
                 registered_type=(matched_vehicle.vehicle_type if matched_vehicle else None),
             )
+            brand_res = brand_recognizer.detect_brand(
+                frame_bgr,
+                full_bbox,
+                ocr_candidates=plate_res.candidates,
+                registered_brand=(
+                    getattr(matched_vehicle, "vehicle_brand", None)
+                    or getattr(matched_vehicle, "company_name", None)
+                    if matched_vehicle
+                    else None
+                ),
+                registered_model=(getattr(matched_vehicle, "vehicle_model", None) if matched_vehicle else None),
+                logo_company_name=logo_res.company_name,
+                plate_text=plate_res.plate_text or None,
+                allow_badge_ocr=True,
+            )
+            if (
+                matched_vehicle is not None
+                and not getattr(matched_vehicle, "vehicle_brand", None)
+                and brand_res.brand != "Unknown"
+                and brand_res.confidence >= 0.70
+            ):
+                matched_vehicle.vehicle_brand = brand_res.brand
+                if brand_res.model and not getattr(matched_vehicle, "vehicle_model", None):
+                    matched_vehicle.vehicle_model = brand_res.model
             marked_frame = self._render_marked_frame(
                 frame_bgr,
                 full_bbox,
@@ -809,6 +814,10 @@ class ScanProcessor:
                 "source": source_label,
                 "camera_type": cam_type,
                 "vehicle_type": detected_vehicle_type,
+                "vehicle_brand": brand_res.brand,
+                "vehicle_model": brand_res.model,
+                "brand_source": brand_res.source,
+                "brand_confidence": brand_res.confidence,
                 "apply_rois": apply_rois,
                 "plate_bbox": plate_res.bbox,
                 "plate_raw_text": plate_res.raw_text,
@@ -841,6 +850,8 @@ class ScanProcessor:
                 match_type=match_type,
                 detected_text=plate_res.plate_text or None,
                 vehicle_type=detected_vehicle_type,
+                vehicle_brand=brand_res.brand,
+                vehicle_model=brand_res.model,
                 matched_company=matched_company,
                 resident_id=resident_id,
                 member_name=member_name,
@@ -875,6 +886,8 @@ class ScanProcessor:
                 "match_type": match_type,
                 "detected_text": plate_res.plate_text or None,
                 "vehicle_type": detected_vehicle_type,
+                "vehicle_brand": brand_res.brand,
+                "vehicle_model": brand_res.model,
                 "matched_company": matched_company,
                 "resident_id": resident_id,
                 "member_name": member_name,
@@ -901,7 +914,7 @@ class ScanProcessor:
                 ],
                 "plate_crop_url": f"/api/scans/{scan_log.id}/snapshot/plate" if plate_crop_file else None,
                 "details": details,
-                "timestamp": iso_utc_now(),
+                "timestamp": to_iso_utc(scan_log.timestamp) or iso_utc_now(),
             }
 
             alert_dispatcher.enqueue_scan_alert(db, event_payload)
@@ -984,6 +997,20 @@ class ScanProcessor:
                 full_bbox,
                 registered_type=(matched_vehicle.vehicle_type if matched_vehicle else None),
             )
+            rev_brand = brand_recognizer.detect_brand(
+                frame_bgr,
+                full_bbox,
+                ocr_candidates=plate_res.candidates,
+                registered_brand=(
+                    getattr(matched_vehicle, "vehicle_brand", None)
+                    or getattr(matched_vehicle, "company_name", None)
+                    if matched_vehicle
+                    else None
+                ),
+                registered_model=(getattr(matched_vehicle, "vehicle_model", None) if matched_vehicle else None),
+                plate_text=plate_res.plate_text or None,
+                allow_badge_ocr=True,
+            )
             marked_frame = self._render_marked_frame(
                 frame_bgr,
                 full_bbox,
@@ -1007,6 +1034,9 @@ class ScanProcessor:
                 "operator": operator,
                 "camera_type": cam_type,
                 "vehicle_type": detected_vehicle_type,
+                "vehicle_brand": rev_brand.brand,
+                "vehicle_model": rev_brand.model,
+                "brand_source": rev_brand.source,
                 "plate_bbox": plate_res.bbox,
                 "plate_raw_text": plate_res.raw_text,
                 "reverse_log": True,
@@ -1021,6 +1051,8 @@ class ScanProcessor:
                 match_type="PLATE" if plate_res.detected else "NONE",
                 detected_text=plate_res.plate_text or None,
                 vehicle_type=detected_vehicle_type,
+                vehicle_brand=rev_brand.brand,
+                vehicle_model=rev_brand.model,
                 matched_company=matched_vehicle.company_name if matched_vehicle else None,
                 resident_id=resident_id,
                 member_name=member_name,
@@ -1054,6 +1086,8 @@ class ScanProcessor:
                 "match_type": scan_log.match_type,
                 "detected_text": plate_res.plate_text or None,
                 "vehicle_type": detected_vehicle_type,
+                "vehicle_brand": rev_brand.brand,
+                "vehicle_model": rev_brand.model,
                 "matched_company": scan_log.matched_company,
                 "resident_id": resident_id,
                 "member_name": member_name,
@@ -1074,7 +1108,7 @@ class ScanProcessor:
                 ],
                 "plate_crop_url": f"/api/scans/{scan_log.id}/snapshot/plate" if plate_crop_file else None,
                 "details": details,
-                "timestamp": iso_utc_now(),
+                "timestamp": to_iso_utc(scan_log.timestamp) or iso_utc_now(),
             }
             alert_dispatcher.enqueue_scan_alert(db, event_payload)
 

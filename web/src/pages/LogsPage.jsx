@@ -1,27 +1,28 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
+  Clock,
   Download,
+  PauseCircle,
+  PlayCircle,
+  Power,
   RefreshCw,
+  RotateCcw,
   ScrollText,
   Search,
   SlidersHorizontal,
+  Square,
+  Trash2,
 } from 'lucide-react';
-import api, { parseUtcDate } from '../api/client';
+import api, {
+  clearBrowserCachesAndCookies,
+  formatDateTime,
+  formatUptime,
+} from '../api/client';
 import PaginationBar from '../components/PaginationBar';
 
 function formatLogTimestamp(raw) {
-  if (!raw) return '—';
-  const d = parseUtcDate(raw);
-  if (Number.isNaN(d.getTime())) return String(raw);
-  return d.toLocaleString(undefined, {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  });
+  return formatDateTime(raw);
 }
 
 function levelBadge(level) {
@@ -35,10 +36,14 @@ function levelBadge(level) {
   return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35';
 }
 
-export default function LogsPage() {
+export default function LogsPage({ serviceStatus, onToggleService }) {
   const [items, setItems] = useState([]);
   const [total, setTotal] = useState(0);
   const [categories, setCategories] = useState([]);
+  const [runtime, setRuntime] = useState(null);
+  const [uptimeTick, setUptimeTick] = useState(0);
+  const [actionBusy, setActionBusy] = useState('');
+  const [actionMsg, setActionMsg] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -50,10 +55,20 @@ export default function LogsPage() {
   const [timeFrom, setTimeFrom] = useState('');
   const [timeTo, setTimeTo] = useState('');
   const [search, setSearch] = useState('');
-  const [sort, setSort] = useState('desc');
+  const [sort, setSort] = useState('recent');
 
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
+
+  const loadRuntime = useCallback(async () => {
+    try {
+      const res = await api.get('/api/system/runtime');
+      setRuntime(res.data);
+      setUptimeTick(0);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
 
   const loadLogs = useCallback(async () => {
     setLoading(true);
@@ -77,6 +92,10 @@ export default function LogsPage() {
       setItems(Array.isArray(res.data?.items) ? res.data.items : []);
       setTotal(Number(res.data?.total || 0));
       setCategories(Array.isArray(res.data?.categories) ? res.data.categories : []);
+      if (res.data?.runtime) {
+        setRuntime((prev) => ({ ...(prev || {}), ...res.data.runtime }));
+        setUptimeTick(0);
+      }
     } catch (err) {
       setError(
         err?.response?.data?.detail ||
@@ -89,8 +108,64 @@ export default function LogsPage() {
   }, [source, category, level, dateFrom, dateTo, timeFrom, timeTo, search, sort, page, pageSize]);
 
   useEffect(() => {
+    loadRuntime();
     loadLogs();
-  }, [loadLogs]);
+    const onSync = (e) => {
+      const d = e.detail || {};
+      if (['service', 'settings'].includes(d.domain) || d.event === 'cache_cleared' || d.event === 'service_status') {
+        loadRuntime();
+      }
+    };
+    window.addEventListener('edgegate:sync', onSync);
+    const t = setInterval(() => setUptimeTick((v) => v + 1), 1000);
+    return () => {
+      window.removeEventListener('edgegate:sync', onSync);
+      clearInterval(t);
+    };
+  }, [loadLogs, loadRuntime]);
+
+  const handleRuntimeAction = async (kind) => {
+    setActionBusy(kind);
+    setActionMsg('');
+    setError('');
+    try {
+      if (kind === 'start' || kind === 'stop' || kind === 'pause' || kind === 'resume') {
+        if (onToggleService) {
+          await onToggleService(kind === 'start' || kind === 'resume', '', kind);
+        } else {
+          await api.post('/api/system/service/toggle', { action: kind });
+        }
+        setActionMsg(`Service ${kind.toUpperCase()} executed.`);
+        await loadRuntime();
+        await loadLogs();
+      } else if (kind === 'clear_cache') {
+        const res = await api.post('/api/system/cache/clear');
+        await clearBrowserCachesAndCookies();
+        setRuntime((prev) => ({ ...(prev || {}), ...res.data }));
+        setActionMsg('All runtime & browser caches cleared.');
+        await loadLogs();
+      } else if (kind === 'restart') {
+        await api.post('/api/system/restart');
+        setActionMsg('Fresh restart initiated — clearing caches & reloading...');
+        await clearBrowserCachesAndCookies();
+        const deadline = Date.now() + 20000;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 900));
+          try {
+            const h = await api.get('/health', { timeout: 2000 });
+            if (h?.data?.status === 'ok') break;
+          } catch {
+            // waiting for server restart
+          }
+        }
+        window.location.reload();
+      }
+    } catch (err) {
+      setError(err?.response?.data?.detail || err?.message || `Action '${kind}' failed.`);
+    } finally {
+      setActionBusy('');
+    }
+  };
 
   const handleResetFilters = () => {
     setSource('all');
@@ -101,7 +176,7 @@ export default function LogsPage() {
     setTimeFrom('');
     setTimeTo('');
     setSearch('');
-    setSort('desc');
+    setSort('recent');
     setPage(1);
   };
 
@@ -125,7 +200,7 @@ export default function LogsPage() {
       const rows = res.data?.items || [];
       const lines = rows.map(
         (r) =>
-          `[${r.timestamp || ''}] [${r.source || ''}] [${r.level || 'INFO'}] [${r.category || 'GENERAL'}]${
+          `[${formatDateTime(r.timestamp)}] [${r.source || ''}] [${r.level || 'INFO'}] [${r.category || 'GENERAL'}]${
             r.actor ? ` [actor=${r.actor}]` : ''
           }${r.trace_id ? ` [trace=${r.trace_id}]` : ''} ${r.message || ''}`
       );
@@ -174,6 +249,145 @@ export default function LogsPage() {
           </button>
         </div>
       </div>
+
+      {/* System Status & Control Card (Last Restarted, Running Time, Last Cache Cleared + Start/Stop/Pause/Restart) */}
+      {(() => {
+        const effState =
+          serviceStatus?.service_state ||
+          runtime?.service_state ||
+          (serviceStatus?.service_enabled === false || runtime?.service_enabled === false ? 'PAUSED' : 'ACTIVE');
+        const isActive = effState === 'ACTIVE';
+        const isStopped = effState === 'STOPPED';
+        const liveUptimeSecs = (Number(runtime?.uptime_seconds) || 0) + uptimeTick;
+
+        return (
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Power className={`h-5 w-5 ${isActive ? 'text-emerald-400' : isStopped ? 'text-rose-400' : 'text-amber-400'}`} />
+                <div>
+                  <div className="text-sm font-bold text-white flex items-center gap-2">
+                    About EdgeGate System Runtime
+                    <span
+                      className={`rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${
+                        isActive
+                          ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                          : isStopped
+                            ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                            : 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                      }`}
+                    >
+                      {effState}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400">
+                    Control ANPR scanning service (Start / Stop, Pause / Resume, Restart) &amp; monitor uptime and cache health
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Start / Stop Toggle */}
+                <button
+                  type="button"
+                  disabled={actionBusy !== ''}
+                  onClick={() => handleRuntimeAction(isStopped ? 'start' : 'stop')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                    isStopped
+                      ? 'border-emerald-500/50 bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                      : 'border-rose-500/50 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                  }`}
+                >
+                  {isStopped ? <PlayCircle className="h-3.5 w-3.5" /> : <Square className="h-3.5 w-3.5" />}
+                  {isStopped ? 'Start Service' : 'Stop Service'}
+                </button>
+
+                {/* Pause / Resume Toggle */}
+                <button
+                  type="button"
+                  disabled={actionBusy !== ''}
+                  onClick={() => handleRuntimeAction(isActive ? 'pause' : 'resume')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                    isActive
+                      ? 'border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                      : 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                  }`}
+                >
+                  {isActive ? <PauseCircle className="h-3.5 w-3.5" /> : <PlayCircle className="h-3.5 w-3.5" />}
+                  {isActive ? 'Pause' : 'Resume'}
+                </button>
+
+                {/* Restart */}
+                <button
+                  type="button"
+                  disabled={actionBusy !== ''}
+                  onClick={() => handleRuntimeAction('restart')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/50 bg-sky-500/15 hover:bg-sky-500/25 px-3 py-1.5 text-xs font-semibold text-sky-200 disabled:opacity-50"
+                >
+                  <RotateCcw className={`h-3.5 w-3.5 ${actionBusy === 'restart' ? 'animate-spin' : ''}`} />
+                  Restart
+                </button>
+
+                {/* Clear Cache */}
+                <button
+                  type="button"
+                  disabled={actionBusy !== ''}
+                  onClick={() => handleRuntimeAction('clear_cache')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-200 disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5 text-amber-300" />
+                  Clear Cache
+                </button>
+              </div>
+            </div>
+
+            {actionMsg && (
+              <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-200">
+                {actionMsg}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3">
+                <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                  <Activity className="h-3.5 w-3.5 text-emerald-400" />
+                  Running Time (Uptime)
+                </div>
+                <div className="mt-1 font-mono text-sm font-bold text-white">
+                  {formatUptime(liveUptimeSecs)}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3">
+                <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                  <RotateCcw className="h-3.5 w-3.5 text-sky-400" />
+                  Last Restarted
+                </div>
+                <div className="mt-1 font-mono text-xs font-semibold text-sky-200">
+                  {formatDateTime(runtime?.last_restarted_at || runtime?.last_restart_at)}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3">
+                <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                  <Trash2 className="h-3.5 w-3.5 text-amber-400" />
+                  Last Cache Cleared
+                </div>
+                <div className="mt-1 font-mono text-xs font-semibold text-amber-200">
+                  {formatDateTime(runtime?.last_cache_cleared_at)}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-3">
+                <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                  <Clock className="h-3.5 w-3.5 text-emerald-400" />
+                  Next Scheduled Restart ({runtime?.auto_restart_hours || 1}h)
+                </div>
+                <div className="mt-1 font-mono text-xs font-semibold text-emerald-200">
+                  {runtime?.next_restart_at ? formatDateTime(runtime.next_restart_at) : 'Manual Only'}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Filters */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
@@ -306,8 +520,8 @@ export default function LogsPage() {
               }}
               className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-white"
             >
-              <option value="desc">Newest First</option>
-              <option value="asc">Oldest First</option>
+              <option value="recent">Newest First</option>
+              <option value="oldest">Oldest First</option>
             </select>
           </div>
         </div>

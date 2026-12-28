@@ -47,6 +47,24 @@ def update_tunnel_config(payload: TunnelConfigUpdate) -> dict:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
+@router.post("/install")
+def install_tunnel_binary() -> dict:
+    """Download and install the official cloudflared binary locally for instant remote internet access."""
+    try:
+        return tunnel_manager.install_binary()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/quick-start")
+def start_quick_tunnel() -> dict:
+    """Start a zero-config public HTTPS tunnel (trycloudflare.com) for instant anywhere mobile/web access."""
+    try:
+        return tunnel_manager.start_quick()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
 @router.post("/start")
 def start_tunnel() -> dict:
     """Start the outbound Cloudflare Tunnel to 127.0.0.1:<active_port>."""

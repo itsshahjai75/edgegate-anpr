@@ -83,6 +83,8 @@ class Vehicle(Base):
     email = Column(String(160), nullable=True)
     company_name = Column(String(120), nullable=True)
     vehicle_type = Column(String(48), nullable=True, default="Car")
+    vehicle_brand = Column(String(64), nullable=True)
+    vehicle_model = Column(String(64), nullable=True)
     is_member = Column(Boolean, nullable=False, default=True)
     plate_syntax_valid = Column(Boolean, nullable=False, default=True)
     notes = Column(Text, nullable=True)
@@ -184,6 +186,8 @@ class ScanLog(Base):
     match_type = Column(String(32), nullable=False)
     detected_text = Column(String(64), nullable=True, index=True)
     vehicle_type = Column(String(32), nullable=False, default="Unknown", index=True)
+    vehicle_brand = Column(String(64), nullable=False, default="Unknown", index=True)
+    vehicle_model = Column(String(64), nullable=True)
     matched_company = Column(String(120), nullable=True)
     resident_id = Column(
         Integer,

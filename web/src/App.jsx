@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
@@ -68,6 +68,8 @@ export default function App() {
   const [serverVersion, setServerVersion] = useState(WEB_VERSION);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [alarmMuted, setAlarmMuted] = useState(() => localStorage.getItem('edgegate_alarm_muted') === '1');
+  const [logoutNotice, setLogoutNotice] = useState('');
+  const lastActivityRef = useRef(Date.now());
 
   const playUnverifiedAlarm = useCallback(() => {
     try {
@@ -174,7 +176,7 @@ export default function App() {
       return;
     }
 
-    if (payload.event === 'settings_updated' || payload.event === 'data_sync') {
+    if (payload.event === 'settings_updated' || payload.event === 'data_sync' || payload.event === 'cache_cleared') {
       window.dispatchEvent(new CustomEvent('edgegate:sync', { detail: payload }));
       return;
     }
@@ -268,12 +270,12 @@ export default function App() {
 
   const { connected: wsConnected } = useEventStream(bootState === 'ready', handleWsEvent);
 
-  const handleToggleService = async (nextEnabled, reason = '') => {
+  const handleToggleService = async (nextEnabled, reason = '', action = undefined) => {
     setTogglingService(true);
     try {
       const res = await api.post('/api/system/service/toggle', {
-        enabled: nextEnabled,
-        reason: nextEnabled ? '' : reason || 'Paused by Admin',
+        ...(action ? { action } : { enabled: nextEnabled }),
+        reason: nextEnabled || action === 'start' || action === 'resume' ? '' : reason || 'Paused by Admin',
       });
       setServiceStatus(res.data);
     } finally {
@@ -281,11 +283,43 @@ export default function App() {
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = useCallback((notice = '') => {
     clearAuthSession();
     setUser(null);
+    setLogoutNotice(notice);
     setBootState('login');
-  };
+  }, []);
+
+  // Inactivity & tab-return session timeout (15 minutes)
+  useEffect(() => {
+    if (bootState !== 'ready') return undefined;
+    const INACTIVITY_MS = 15 * 60 * 1000;
+    lastActivityRef.current = Date.now();
+
+    const bump = () => {
+      lastActivityRef.current = Date.now();
+    };
+    const checkIdle = () => {
+      if (Date.now() - lastActivityRef.current >= INACTIVITY_MS) {
+        handleLogout('Auto-logged out after 15 minutes of screen inactivity.');
+      }
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        checkIdle();
+      }
+    };
+
+    const events = ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll'];
+    events.forEach((ev) => window.addEventListener(ev, bump, { passive: true }));
+    document.addEventListener('visibilitychange', onVis);
+    const timer = setInterval(checkIdle, 15000);
+    return () => {
+      events.forEach((ev) => window.removeEventListener(ev, bump));
+      document.removeEventListener('visibilitychange', onVis);
+      clearInterval(timer);
+    };
+  }, [bootState, handleLogout]);
 
   if (bootState === 'loading') {
     return (
@@ -309,7 +343,10 @@ export default function App() {
   if (bootState === 'login') {
     return (
       <LoginPage
+        logoutNotice={logoutNotice}
         onLoginSuccess={(loggedUser) => {
+          setLogoutNotice('');
+          lastActivityRef.current = Date.now();
           setUser(loggedUser);
           setBootState('ready');
         }}
@@ -530,7 +567,7 @@ export default function App() {
           </div>
           <button
             type="button"
-            onClick={handleLogout}
+            onClick={() => handleLogout('')}
             className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200"
           >
             <LogOut className="h-3.5 w-3.5" />
@@ -602,7 +639,12 @@ export default function App() {
         {activeTab === 'companies' && <CompaniesPage />}
         {activeTab === 'cameras' && <CamerasPage serviceStatus={serviceStatus} />}
         {activeTab === 'testlab' && <TestLabPage />}
-        {activeTab === 'logs' && <LogsPage />}
+        {activeTab === 'logs' && (
+          <LogsPage
+            serviceStatus={serviceStatus}
+            onToggleService={handleToggleService}
+          />
+        )}
         {activeTab === 'settings' && (
           <SettingsPage
             wsConnected={wsConnected}

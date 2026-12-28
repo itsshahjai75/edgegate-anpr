@@ -187,7 +187,7 @@ class CameraWorker:
         self._jpeg_cache_seq: int = -1
         self._jpeg_cache_overlay: Optional[bytes] = None
         self._jpeg_cache_plain: Optional[bytes] = None
-        self._frame_ring: deque[tuple[float, np.ndarray]] = deque(maxlen=3)
+        self._frame_ring: deque[tuple[float, np.ndarray]] = deque(maxlen=5)
         self._last_ring_mono: float = 0.0
         self._scan_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix=f"cam-scan-{camera_id}"
@@ -211,6 +211,8 @@ class CameraWorker:
         self._active_burst_until: float = 0.0
         self._consecutive_fail_count: int = 0
         self._source_url: str = ""
+        self._last_status_log_mono: float = 0.0
+        self._last_heartbeat_scan_mono: float = 0.0
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -270,15 +272,25 @@ class CameraWorker:
 
     def _set_status(self, status: str, error: Optional[str] = None) -> None:
         changed = (status != self._status) or (error != self._last_error)
+        prev_status = self._status
         self._status = status
         self._last_error = error
         if changed:
-            trace_logger.log(
-                "CAMERA",
-                f"Cam#{self.camera_id} status={status} fps={round(self._fps, 1)} "
-                f"res={self._resolution or 'unknown'} error={error}",
-                level="WARN" if error else "INFO",
+            now_m = time.monotonic()
+            # Rate-limit repetitive reconnect chatter; log transitions or errors at most once per 15 min
+            is_important = (
+                status in ("OFFLINE", "ERROR", "PAUSED", "SERVICE_PAUSED")
+                or (status == "ONLINE" and prev_status in ("OFFLINE", "ERROR", "PAUSED", "SERVICE_PAUSED"))
+                or (now_m - self._last_status_log_mono >= 900.0)
             )
+            if is_important:
+                self._last_status_log_mono = now_m
+                trace_logger.log(
+                    "CAMERA",
+                    f"Cam#{self.camera_id} status={status} fps={round(self._fps, 1)} "
+                    f"res={self._resolution or 'unknown'}" + (f" error={error}" if error else ""),
+                    level="WARN" if error else "INFO",
+                )
             ws_hub.broadcast_threadsafe(
                 "camera_status",
                 self.get_status(),
@@ -332,14 +344,14 @@ class CameraWorker:
         self, fallback_frame: np.ndarray, plate_roi: dict[str, Any], trigger_mono: float
     ) -> np.ndarray:
         """Wait briefly for moving car (20-25km/h) to center inside ROI, then pick sharpest frame."""
-        self._stop_event.wait(0.18)
+        self._stop_event.wait(0.22)
         with self._frame_lock:
             candidates = [frm.copy() for ts, frm in self._frame_ring if ts >= trigger_mono - 0.05]
         if not candidates:
             return fallback_frame
         best_frame = candidates[-1]
         best_score = -1.0
-        for frm in candidates[-4:]:
+        for frm in candidates[-5:]:
             crop = crop_normalized_roi(frm, plate_roi)
             score = ROIMotionDetector.compute_vehicle_focus_score(crop)
             if score > best_score:
@@ -347,17 +359,30 @@ class CameraWorker:
                 best_frame = frm
         return best_frame
 
-    def _run_async_scan(self, trigger_frame: np.ndarray, cam_snapshot: Camera, trigger_mono: float) -> None:
+    def _run_async_scan(
+        self,
+        trigger_frame: np.ndarray,
+        cam_snapshot: Camera,
+        trigger_mono: float,
+        source_label: str = "ROI_MOTION_TRIGGER",
+    ) -> None:
         try:
             plate_roi = json.loads(cam_snapshot.plate_roi_json)
-            peak_frame = self._pick_best_approach_frame(trigger_frame, plate_roi, trigger_mono)
+            peak_frame = (
+                trigger_frame
+                if source_label == "HEARTBEAT_SCAN"
+                else self._pick_best_approach_frame(trigger_frame, plate_roi, trigger_mono)
+            )
             result = scan_processor.process_frame(
                 peak_frame,
                 cam_snapshot,
                 apply_rois=True,
                 bypass_cooldown=False,
-                source_label="ROI_MOTION_TRIGGER",
+                source_label=source_label,
             )
+            if result and result.get("skipped_non_vehicle"):
+                # Vehicle tracked in ROI but frame was blurred/entering -> allow quick retry (~2.2s instead of 12s)
+                self._last_heartbeat_scan_mono = max(0.0, time.monotonic() - 9.8)
             if (
                 result
                 and not result.get("cooldown_blocked")
@@ -572,7 +597,7 @@ class CameraWorker:
                             self._frame_seq += 1
                             # Only retain multi-frame ring buffer during active vehicle motion; keep zero ring RAM when idle
                             if in_active_burst:
-                                if now - self._last_ring_mono >= 0.12:
+                                if now - self._last_ring_mono >= 0.06:
                                     self._frame_ring.append((now, frame))
                                     self._last_ring_mono = now
                             elif self._frame_ring:
@@ -634,11 +659,25 @@ class CameraWorker:
                             )
                             if motion and not self._scan_busy.is_set():
                                 self._active_burst_until = now + 3.5
+                                self._last_heartbeat_scan_mono = now
                                 self._scan_busy.set()
                                 self._scan_busy_since = now
                                 self._scan_executor.submit(
-                                    self._run_async_scan, frame.copy(), cam, now
+                                    self._run_async_scan, frame.copy(), cam, now, "ROI_MOTION_TRIGGER"
                                 )
+                            elif (
+                                not self._scan_busy.is_set()
+                                and (now - self._last_heartbeat_scan_mono) >= 12.0
+                            ):
+                                # Periodic safety check: catches stationary/slow vehicles waiting at the gate
+                                self._last_heartbeat_scan_mono = now
+                                roi_crop = crop_normalized_roi(frame, plate_roi)
+                                if ROIMotionDetector.compute_vehicle_focus_score(roi_crop) >= 18.0:
+                                    self._scan_busy.set()
+                                    self._scan_busy_since = now
+                                    self._scan_executor.submit(
+                                        self._run_async_scan, frame.copy(), cam, now, "HEARTBEAT_SCAN"
+                                    )
 
                             # Optional hardware IR-remote / limit-switch sensor polling (only when barrier_driver != NONE)
                             if (
@@ -870,12 +909,20 @@ class CameraManager:
             with self._lock:
                 self._last_checked[cam.id] = checked_at
             summary.append(item)
+            if trigger == "MANUAL_CHECK" or item["status"] in ("OFFLINE", "RECONNECTING", "ERROR"):
+                trace_logger.log(
+                    "CAMERA_CHECK",
+                    f"[{trigger}] Cam#{cam.id} '{cam.name}' status={item['status']} "
+                    f"fps={item['fps']} res={item['resolution'] or '-'}"
+                    + (f" error={item['last_error']}" if item["last_error"] else ""),
+                    level="WARN" if item["status"] in ("OFFLINE", "RECONNECTING", "ERROR") else "INFO",
+                )
+
+        if trigger != "MANUAL_CHECK":
+            online_n = sum(1 for s in summary if s["status"] == "ONLINE")
             trace_logger.log(
-                "CAMERA_CHECK",
-                f"[{trigger}] Cam#{cam.id} '{cam.name}' gate='{cam.gate_name}' "
-                f"active={cam.is_active} status={item['status']} fps={item['fps']} "
-                f"res={item['resolution'] or '-'} error={item['last_error']}",
-                level="WARN" if item["status"] in ("OFFLINE", "RECONNECTING") else "INFO",
+                "CAMERA_15M",
+                f"Periodic health check ({trigger}): {online_n}/{len(summary)} cameras ONLINE, service_enabled={svc_enabled}",
             )
 
         with self._lock:

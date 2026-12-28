@@ -15,7 +15,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import api, { buildMediaUrl } from '../api/client';
+import api, { buildMediaUrl, formatDateTime } from '../api/client';
 import SmoothCameraFeed from '../components/SmoothCameraFeed';
 import StatusBadge from '../components/StatusBadge';
 
@@ -794,7 +794,7 @@ export default function CamerasPage({ serviceStatus }) {
 
               {live.last_checked_at && (
                 <div className="text-[11px] text-slate-500">
-                  Last 15-min audit: {new Date(live.last_checked_at).toLocaleString()}
+                  Last 15-min audit: {formatDateTime(live.last_checked_at)}
                 </div>
               )}
 

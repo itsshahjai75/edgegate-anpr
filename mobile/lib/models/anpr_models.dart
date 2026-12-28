@@ -218,6 +218,9 @@ class ScanEventModel {
   final String scanStatus;
   final String matchType;
   final String? detectedText;
+  final String? vehicleType;
+  final String? vehicleBrand;
+  final String? vehicleModel;
   final String? matchedCompany;
   final double confidence;
   final bool isVerified;
@@ -233,6 +236,9 @@ class ScanEventModel {
     required this.scanStatus,
     required this.matchType,
     this.detectedText,
+    this.vehicleType,
+    this.vehicleBrand,
+    this.vehicleModel,
     this.matchedCompany,
     required this.confidence,
     this.isVerified = true,
@@ -249,6 +255,9 @@ class ScanEventModel {
         scanStatus: json['scan_status']?.toString() ?? 'DENIED',
         matchType: json['match_type']?.toString() ?? 'NONE',
         detectedText: json['detected_text']?.toString(),
+        vehicleType: json['vehicle_type']?.toString(),
+        vehicleBrand: json['vehicle_brand']?.toString(),
+        vehicleModel: json['vehicle_model']?.toString(),
         matchedCompany: json['matched_company']?.toString(),
         confidence: (json['confidence'] as num?)?.toDouble() ?? 0.0,
         isVerified: json['is_verified'] != false,
@@ -282,7 +291,7 @@ class BarrierStateModel {
 }
 
 class HealthModel {
-  static const String mobileAppVersion = '2.1.5';
+  static const String mobileAppVersion = '2.1.7';
   final String status;
   final String version;
   final String buildDate;

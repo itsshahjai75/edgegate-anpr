@@ -15,9 +15,10 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import AuditLog, ScanLog, User
+from app.models import AuditLog, ScanLog, User, Vehicle
 from app.routers.scans import compute_log_tag, serialize_scan_row
 from app.security import get_current_user, get_current_user_media
+from app.services.brand_recognizer import normalize_vehicle_brand_label
 from app.services.retention_manager import retention_manager
 
 
@@ -49,6 +50,7 @@ def _apply_analysis_filters(
     status: Optional[str],
     trigger_tag: Optional[str] = None,
     vehicle_type: Optional[str] = None,
+    vehicle_brand: Optional[str] = None,
     camera_type: Optional[str],
     camera_id: Optional[int],
     date_from: Optional[str],
@@ -72,6 +74,8 @@ def _apply_analysis_filters(
         query = query.filter(ScanLog.camera_type == camera_type.upper())
     if vehicle_type and vehicle_type.strip().lower() != "all":
         query = query.filter(ScanLog.vehicle_type == vehicle_type.strip())
+    if vehicle_brand and vehicle_brand.strip().lower() != "all":
+        query = query.filter(ScanLog.vehicle_brand == vehicle_brand.strip())
 
     dt_from = _parse_date(date_from, end_of_day=False)
     dt_to = _parse_date(date_to, end_of_day=True)
@@ -172,7 +176,7 @@ def _apply_analysis_filters(
     return rows
 
 
-def _build_summary(rows: list[ScanLog]) -> dict:
+def _build_summary(rows: list[ScanLog], db: Optional[Session] = None) -> dict:
     total = len(rows)
     verified = sum(1 for r in rows if r.is_verified)
     unverified = total - verified
@@ -217,9 +221,51 @@ def _build_summary(rows: list[ScanLog]) -> dict:
     ]
 
     vehicle_counts: dict[str, int] = {}
-    for r in rows:
+    brand_counts: dict[str, int] = {}
+    unique_plate_brands: dict[str, str] = {}
+    for idx, r in enumerate(rows):
         vt = getattr(r, "vehicle_type", None) or "Unknown"
         vehicle_counts[vt] = vehicle_counts.get(vt, 0) + 1
+        vb = getattr(r, "vehicle_brand", None) or "Unknown"
+        brand_counts[vb] = brand_counts.get(vb, 0) + 1
+        plate_key = (r.detected_text or "").strip().upper()
+        if plate_key:
+            prev_b = unique_plate_brands.get(plate_key)
+            if not prev_b or prev_b == "Unknown":
+                unique_plate_brands[plate_key] = vb
+        else:
+            unique_plate_brands[f"__ANON_{r.id or idx}"] = vb
+
+    society_plate_brands: dict[str, str] = dict(unique_plate_brands)
+    if db is not None:
+        try:
+            reg_rows = db.query(Vehicle.plate_number, Vehicle.vehicle_brand, Vehicle.company_name).filter(
+                Vehicle.is_active.is_(True),
+                Vehicle.is_member.is_(True),
+            ).all()
+            for p_no, reg_vb, reg_comp in reg_rows:
+                norm_vb = normalize_vehicle_brand_label(reg_vb) or normalize_vehicle_brand_label(reg_comp) or (reg_vb.strip() if reg_vb else None)
+                p_key = (p_no or "").strip().upper()
+                if p_key and norm_vb and (p_key not in society_plate_brands or society_plate_brands[p_key] == "Unknown"):
+                    society_plate_brands[p_key] = norm_vb
+        except Exception:
+            pass
+
+    society_brand_counts: dict[str, int] = {}
+    for b_val in society_plate_brands.values():
+        society_brand_counts[b_val] = society_brand_counts.get(b_val, 0) + 1
+    society_brand_counts = dict(
+        sorted(
+            society_brand_counts.items(),
+            key=lambda kv: (kv[0] == "Unknown", -kv[1], kv[0]),
+        )
+    )
+    brand_counts = dict(
+        sorted(
+            brand_counts.items(),
+            key=lambda kv: (kv[0] == "Unknown", -kv[1], kv[0]),
+        )
+    )
 
     return {
         "total": total,
@@ -238,6 +284,8 @@ def _build_summary(rows: list[ScanLog]) -> dict:
         "avg_accuracy_pct": avg_acc,
         "camera_breakdown": camera_breakdown,
         "vehicle_breakdown": vehicle_counts,
+        "brand_breakdown": brand_counts,
+        "society_brand_counts": society_brand_counts,
     }
 
 
@@ -249,6 +297,7 @@ def _format_filter_banner(
     status: Optional[str],
     trigger_tag: Optional[str],
     vehicle_type: Optional[str] = None,
+    vehicle_brand: Optional[str] = None,
     camera_type: Optional[str],
     date_from: Optional[str],
     date_to: Optional[str],
@@ -261,6 +310,8 @@ def _format_filter_banner(
         parts.append(f"Tag={trigger_tag.upper()}")
     if vehicle_type and vehicle_type != "all":
         parts.append(f"Vehicle={vehicle_type}")
+    if vehicle_brand and vehicle_brand != "all":
+        parts.append(f"Brand={vehicle_brand}")
     if status and status != "all":
         parts.append(f"Status={status.upper()}")
     if camera_type:
@@ -288,6 +339,7 @@ def query_analysis_logs(
     status: Optional[str] = Query(default=None),
     trigger_tag: Optional[str] = Query(default=None),
     vehicle_type: Optional[str] = Query(default=None),
+    vehicle_brand: Optional[str] = Query(default=None),
     camera_type: Optional[str] = Query(default=None),
     camera_id: Optional[int] = Query(default=None),
     date_from: Optional[str] = Query(default=None),
@@ -309,6 +361,7 @@ def query_analysis_logs(
         status=status,
         trigger_tag=trigger_tag,
         vehicle_type=vehicle_type,
+        vehicle_brand=vehicle_brand,
         camera_type=camera_type,
         camera_id=camera_id,
         date_from=date_from,
@@ -318,7 +371,7 @@ def query_analysis_logs(
         search=search,
         sort=sort,
     )
-    summary = _build_summary(rows)
+    summary = _build_summary(rows, db=db)
     sliced = rows[offset : offset + limit]
     return {
         "summary": summary,
@@ -334,6 +387,7 @@ def export_analysis_excel(
     status: Optional[str] = Query(default=None),
     trigger_tag: Optional[str] = Query(default=None),
     vehicle_type: Optional[str] = Query(default=None),
+    vehicle_brand: Optional[str] = Query(default=None),
     camera_type: Optional[str] = Query(default=None),
     camera_id: Optional[int] = Query(default=None),
     date_from: Optional[str] = Query(default=None),
@@ -354,6 +408,7 @@ def export_analysis_excel(
         status=status,
         trigger_tag=trigger_tag,
         vehicle_type=vehicle_type,
+        vehicle_brand=vehicle_brand,
         camera_type=camera_type,
         camera_id=camera_id,
         date_from=date_from,
@@ -370,6 +425,7 @@ def export_analysis_excel(
         status=status,
         trigger_tag=trigger_tag,
         vehicle_type=vehicle_type,
+        vehicle_brand=vehicle_brand,
         camera_type=camera_type,
         date_from=date_from,
         date_to=date_to,
@@ -390,6 +446,7 @@ def export_analysis_excel(
         "Log Tag",
         "Plate Number",
         "Vehicle Type",
+        "Car Brand / Make",
         "Member Name",
         "Flat Number",
         "Camera",
@@ -414,7 +471,7 @@ def export_analysis_excel(
     for r in rows:
         ser = serialize_scan_row(r)
         reason = ser.get("barrier_error") or ser.get("status_reason") or ""
-        local_ts = r.timestamp.replace(tzinfo=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        local_ts = r.timestamp.replace(tzinfo=timezone.utc).astimezone().strftime("%d-%m-%Y %a %I:%M:%S %p")
         ws.append(
             [
                 r.id,
@@ -422,6 +479,7 @@ def export_analysis_excel(
                 compute_log_tag(r),
                 r.detected_text or "UNREADABLE",
                 getattr(r, "vehicle_type", None) or "Unknown",
+                getattr(r, "vehicle_brand", None) or "Unknown",
                 r.member_name or "Non-Member / Visitor",
                 r.flat_number or "-",
                 r.camera_name,
@@ -458,6 +516,7 @@ def export_analysis_pdf(
     status: Optional[str] = Query(default=None),
     trigger_tag: Optional[str] = Query(default=None),
     vehicle_type: Optional[str] = Query(default=None),
+    vehicle_brand: Optional[str] = Query(default=None),
     camera_type: Optional[str] = Query(default=None),
     camera_id: Optional[int] = Query(default=None),
     date_from: Optional[str] = Query(default=None),
@@ -478,6 +537,7 @@ def export_analysis_pdf(
         status=status,
         trigger_tag=trigger_tag,
         vehicle_type=vehicle_type,
+        vehicle_brand=vehicle_brand,
         camera_type=camera_type,
         camera_id=camera_id,
         date_from=date_from,
@@ -487,7 +547,7 @@ def export_analysis_pdf(
         search=search,
         sort=sort,
     )
-    summary = _build_summary(rows)
+    summary = _build_summary(rows, db=db)
     filter_desc = _format_filter_banner(
         plate=plate,
         flat=flat,
@@ -495,6 +555,7 @@ def export_analysis_pdf(
         status=status,
         trigger_tag=trigger_tag,
         vehicle_type=vehicle_type,
+        vehicle_brand=vehicle_brand,
         camera_type=camera_type,
         date_from=date_from,
         date_to=date_to,
@@ -512,7 +573,7 @@ def export_analysis_pdf(
     pdf.cell(
         0,
         5,
-        f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')} | Filters: {filter_desc}".encode(
+        f"Generated: {datetime.now().strftime('%d-%m-%Y %a %I:%M:%S %p')} | Filters: {filter_desc}".encode(
             "latin-1", errors="replace"
         ).decode("latin-1"),
         ln=True,
@@ -527,13 +588,14 @@ def export_analysis_pdf(
     )
     pdf.ln(3)
 
-    widths = [11, 30, 24, 22, 18, 32, 16, 26, 13, 15, 14, 16, 20]
+    widths = [10, 28, 22, 20, 15, 22, 28, 14, 24, 12, 13, 13, 15, 17]
     headers = [
         "ID",
         "Timestamp",
         "Log Tag",
         "Plate",
         "Vehicle",
+        "Brand / Make",
         "Member",
         "Flat",
         "Camera",
@@ -553,21 +615,22 @@ def export_analysis_pdf(
     pdf.set_text_color(20, 20, 20)
     pdf.set_font("Helvetica", "", 7.2)
     for r in rows[:400]:
-        local_ts = r.timestamp.replace(tzinfo=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        local_ts = r.timestamp.replace(tzinfo=timezone.utc).astimezone().strftime("%d-%m-%Y %a %I:%M:%S %p")
         vals = [
             str(r.id),
             local_ts,
-            compute_log_tag(r)[:15],
+            compute_log_tag(r)[:14],
             (r.detected_text or "-")[:12],
             (getattr(r, "vehicle_type", None) or "Unknown")[:10],
-            (r.member_name or "Non-Member")[:18],
+            (getattr(r, "vehicle_brand", None) or "Unknown")[:14],
+            (r.member_name or "Non-Member")[:16],
             (r.flat_number or "-")[:8],
-            (r.camera_name or "-")[:14],
+            (r.camera_name or "-")[:13],
             (r.camera_type or "ENTRY")[:5],
             "Yes" if r.is_verified else "No",
             f"{round((r.confidence or 0.0) * 100, 1)}%",
             f"{round(r.response_time_ms or 0.0, 0):.0f}",
-            (r.barrier_action or "-")[:10],
+            (r.barrier_action or "-")[:9],
         ]
         for w, val in zip(widths, vals):
             safe_val = val.encode("latin-1", errors="replace").decode("latin-1")
@@ -590,6 +653,7 @@ def delete_filtered_analysis_logs(
     status: Optional[str] = Query(default=None),
     trigger_tag: Optional[str] = Query(default=None),
     vehicle_type: Optional[str] = Query(default=None),
+    vehicle_brand: Optional[str] = Query(default=None),
     camera_type: Optional[str] = Query(default=None),
     camera_id: Optional[int] = Query(default=None),
     date_from: Optional[str] = Query(default=None),
@@ -610,6 +674,7 @@ def delete_filtered_analysis_logs(
         status=status,
         trigger_tag=trigger_tag,
         vehicle_type=vehicle_type,
+        vehicle_brand=vehicle_brand,
         camera_type=camera_type,
         camera_id=camera_id,
         date_from=date_from,
@@ -633,7 +698,7 @@ def delete_filtered_analysis_logs(
             action="DELETE_FILTERED_SCANS",
             details=(
                 f"Purged filtered logs={deleted_scans} files={deleted_files} "
-                f"filters=[{_format_filter_banner(plate=plate, flat=flat, member=member, status=status, trigger_tag=trigger_tag, vehicle_type=vehicle_type, camera_type=camera_type, date_from=date_from, date_to=date_to, time_from=time_from, time_to=time_to, search=search)}]"
+                f"filters=[{_format_filter_banner(plate=plate, flat=flat, member=member, status=status, trigger_tag=trigger_tag, vehicle_type=vehicle_type, vehicle_brand=vehicle_brand, camera_type=camera_type, date_from=date_from, date_to=date_to, time_from=time_from, time_to=time_to, search=search)}]"
             ),
         )
     )
