@@ -28,10 +28,34 @@ from pathlib import Path
 from typing import Optional
 
 
+def _load_central_version() -> tuple[str, str]:
+    """Read single-source version & build_date from bundled or repo-root VERSION.json."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "VERSION.json")
+    exe_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+    candidates.extend(
+        [
+            exe_dir / "_internal" / "VERSION.json",
+            exe_dir / "VERSION.json",
+            Path(__file__).resolve().parent.parent / "VERSION.json",
+        ]
+    )
+    for p in candidates:
+        if p.is_file():
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+                return str(d["version"]).strip(), str(d["build_date"]).strip()
+            except Exception:
+                pass
+    return "2.1.8", "2026-12-28"
+
+
+APP_VERSION, APP_BUILD_DATE = _load_central_version()
 DEFAULT_PORT = 18472
 APP_DISPLAY_NAME = "EdgeGate ANPR & Boom Barrier"
 APP_PUBLISHER = "EdgeGate Security Systems"
-APP_VERSION = "2.1.7"
 WIN_UNINSTALL_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\EdgeGateANPR"
 WIN_RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 WIN_TASK_NAME = "EdgeGateANPR24x7"
@@ -162,8 +186,176 @@ def _resolve_registered_install_dir() -> Optional[Path]:
     return None
 
 
-def perform_windows_full_uninstall(install_dir: Optional[Path] = None, quiet: bool = False) -> int:
-    """Completely stop, unregister, and permanently delete ONLY the installed PC copy & local DB (never pendrive)."""
+def _inspect_sqlite_counts(db_path: Path) -> dict[str, int]:
+    """Read row counts from an existing SQLite DB safely in read-only mode."""
+    counts = {"users": 0, "cameras": 0, "vehicles": 0, "scans": 0}
+    if not db_path.is_file():
+        return counts
+    try:
+        import sqlite3
+
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
+        try:
+            cur = conn.cursor()
+            for key, table in (
+                ("users", "users"),
+                ("cameras", "cameras"),
+                ("vehicles", "authorized_vehicles"),
+                ("scans", "scan_logs"),
+            ):
+                try:
+                    row = cur.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+                    counts[key] = int(row[0]) if row else 0
+                except Exception:
+                    counts[key] = 0
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return counts
+
+
+def _backup_existing_site_data(app_data: Path, old_ver: str) -> Optional[Path]:
+    """Create a timestamped pre-upgrade backup of DB, config, and license state."""
+    data_dir = app_data / "data"
+    if not data_dir.exists() and not (app_data / "config.json").exists():
+        return None
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    safe_ver = "".join(c if (c.isalnum() or c in "._-") else "_" for c in (old_ver or "unknown"))
+    backup_dir = app_data / "backups" / f"pre_upgrade_v{safe_ver}_{stamp}"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("anpr.db", "anpr.db-wal", "anpr.db-shm", ".jwt_secret", ".license.json", ".license_state.json"):
+        src = data_dir / fname
+        if src.is_file():
+            try:
+                shutil.copy2(src, backup_dir / fname)
+            except OSError:
+                pass
+    cfg_src = app_data / "config.json"
+    if cfg_src.is_file():
+        try:
+            shutil.copy2(cfg_src, backup_dir / "config.json")
+        except OSError:
+            pass
+    return backup_dir
+
+
+def perform_upgrade_check_and_backup(interactive: bool = True) -> int:
+    """Detect prior installation/DB, confirm upgrade & merge with Admin, backup DB, and stop old server."""
+    app_data = get_app_data_root()
+    cfg = load_desktop_config(app_data)
+    port = int(cfg.get("port", DEFAULT_PORT))
+    db_path = app_data / "data" / "anpr.db"
+
+    old_ver = ""
+    old_loc = ""
+    if platform.system() == "Windows":
+        import winreg
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WIN_UNINSTALL_REG_PATH, 0, winreg.KEY_READ) as key:
+                try:
+                    old_ver = str(winreg.QueryValueEx(key, "DisplayVersion")[0] or "").strip()
+                except OSError:
+                    pass
+                try:
+                    old_loc = str(winreg.QueryValueEx(key, "InstallLocation")[0] or "").strip()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    live_info = get_running_edgegate_info(port)
+    if live_info and live_info.get("version"):
+        old_ver = str(live_info["version"]).strip()
+
+    candidate_dirs = [
+        Path(old_loc) if old_loc else None,
+        Path(os.path.expandvars(r"%LOCALAPPDATA%\Programs\EdgeGateANPR")),
+        Path(os.path.expandvars(r"%ProgramFiles%\EdgeGateANPR")),
+    ]
+    legacy_db: Optional[Path] = None
+    legacy_storage: Optional[Path] = None
+    for d in candidate_dirs:
+        if d is None or not d.exists():
+            continue
+        if not old_loc:
+            old_loc = str(d)
+        for rel_db in (d / "data" / "anpr.db", d / "backend" / "data" / "anpr.db"):
+            if rel_db.is_file() and legacy_db is None:
+                legacy_db = rel_db
+                cand_st = rel_db.parent.parent / "storage"
+                if cand_st.is_dir():
+                    legacy_storage = cand_st
+
+    active_db = db_path if db_path.is_file() else legacy_db
+    has_existing_data = active_db is not None and active_db.is_file()
+    has_existing_install = bool(old_ver or old_loc or live_info)
+
+    if not has_existing_install and not has_existing_data:
+        return 0
+
+    counts = _inspect_sqlite_counts(active_db) if active_db else {"users": 0, "cameras": 0, "vehicles": 0, "scans": 0}
+    ver_label = f"v{old_ver}" if old_ver else "Existing Installation"
+    loc_label = old_loc or str(app_data)
+
+    if interactive and platform.system() == "Windows":
+        try:
+            prompt_msg = (
+                f"Existing EdgeGate ANPR detected ({ver_label})!\\n"
+                f"Location: {loc_label}\\n"
+                f"Saved Data: {counts['users']} user(s), {counts['cameras']} camera(s), "
+                f"{counts['vehicles']} vehicle(s), {counts['scans']} scan(s)\\n\\n"
+                f"Upgrade to v{APP_VERSION} and safely MERGE/PRESERVE all existing cameras, vehicles, scans, snapshots, and license?\\n"
+                f"(Yes = Backup, Upgrade & Keep Data | No = Cancel Setup)"
+            )
+            ps_ask = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                f"$r = [System.Windows.Forms.MessageBox]::Show('{prompt_msg}', "
+                f"'EdgeGate ANPR - Upgrade to v{APP_VERSION}', "
+                "[System.Windows.Forms.MessageBoxButtons]::YesNo, "
+                "[System.Windows.Forms.MessageBoxIcon]::Question); "
+                "Write-Output $r"
+            )
+            ans = subprocess.check_output(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_ask],
+                text=True,
+                timeout=120,
+                creationflags=0x08000000,
+            ).strip()
+            if ans.lower() != "yes":
+                print("UPGRADE_CANCELLED_BY_USER=True")
+                return 2
+        except Exception:
+            pass
+
+    _stop_existing_edgegate_processes(port)
+    _wait_for_port_free(port, timeout=6.0)
+    backup_dir = _backup_existing_site_data(app_data, old_ver or "legacy")
+
+    # Migrate legacy DB/storage from old folder if canonical app_data DB doesn't exist yet
+    if not db_path.is_file() and legacy_db is not None and legacy_db.is_file():
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(legacy_db, db_path)
+        if legacy_storage is not None and legacy_storage.is_dir():
+            shutil.copytree(legacy_storage, app_data / "storage", dirs_exist_ok=True)
+
+    cfg["installed_version"] = APP_VERSION
+    if old_ver:
+        cfg["last_upgraded_from"] = old_ver
+    if backup_dir is not None:
+        cfg["last_backup_dir"] = str(backup_dir)
+    save_desktop_config(app_data, cfg)
+    print(f"UPGRADE_READY=True\nOLD_VERSION={old_ver or 'none'}\nNEW_VERSION={APP_VERSION}")
+    return 0
+
+
+def perform_windows_full_uninstall(
+    install_dir: Optional[Path] = None,
+    quiet: bool = False,
+    purge_data: bool = False,
+) -> int:
+    """Stop, unregister, and remove program files while preserving site DB/data unless explicitly purged."""
     if platform.system() != "Windows":
         return 0
     import winreg
@@ -172,27 +364,8 @@ def perform_windows_full_uninstall(install_dir: Optional[Path] = None, quiet: bo
     if target_install_dir is None and install_dir is not None and _is_safe_system_install_dir(install_dir):
         target_install_dir = install_dir.resolve()
 
-    current_pid = os.getpid()
-    # Stop other EdgeGateANPR instances and cloudflared
-    try:
-        subprocess.run(
-            ["taskkill", "/F", "/IM", "cloudflared.exe"],
-            capture_output=True,
-            creationflags=0x08000000,
-            check=False,
-        )
-        ps_kill = (
-            f"Get-Process -Name 'EdgeGateANPR' -ErrorAction SilentlyContinue | "
-            f"Where-Object {{ $_.Id -ne {current_pid} }} | Stop-Process -Force"
-        )
-        subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_kill],
-            capture_output=True,
-            creationflags=0x08000000,
-            check=False,
-        )
-    except Exception:
-        pass
+    cfg = load_desktop_config(get_app_data_root())
+    _stop_existing_edgegate_processes(int(cfg.get("port", DEFAULT_PORT)))
 
     # Remove Scheduled Task & Registry keys
     try:
@@ -227,27 +400,61 @@ def perform_windows_full_uninstall(install_dir: Optional[Path] = None, quiet: bo
             pass
     shutil.rmtree(start_menu_dir, ignore_errors=True)
 
-    # Permanently delete all local DB, snapshots, cache, logs, config, and license state
     app_data = get_app_data_root()
-    shutil.rmtree(app_data, ignore_errors=True)
-
-    # Schedule deletion ONLY of the verified fixed-drive system installation directory (never pendrive/installer media)
-    if target_install_dir is not None and target_install_dir.exists() and _is_safe_system_install_dir(target_install_dir):
+    should_wipe_data = bool(purge_data)
+    if not should_wipe_data and not quiet and app_data.exists():
         try:
-            subprocess.Popen(
-                f'cmd /c ping 127.0.0.1 -n 3 >nul & rmdir /S /Q "{target_install_dir}"',
-                shell=True,
-                creationflags=0x08000000,
+            ps_ask = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "$r = [System.Windows.Forms.MessageBox]::Show("
+                "'EdgeGate ANPR program files are being uninstalled.`n`n"
+                "Do you ALSO want to PERMANENTLY DELETE your database (cameras, vehicles, scans, snapshots, license)?`n`n"
+                "Click NO (Recommended) to KEEP your data safe for future upgrades/reinstalls.', "
+                "'EdgeGate ANPR - Keep Existing Data?', "
+                "[System.Windows.Forms.MessageBoxButtons]::YesNo, "
+                "[System.Windows.Forms.MessageBoxIcon]::Question, "
+                "[System.Windows.Forms.MessageBoxDefaultButton]::Button2); "
+                "Write-Output $r"
             )
+            ans = subprocess.check_output(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_ask],
+                text=True,
+                timeout=120,
+                creationflags=0x08000000,
+            ).strip()
+            should_wipe_data = ans.lower() == "yes"
         except Exception:
-            pass
+            should_wipe_data = False
+
+    if should_wipe_data:
+        shutil.rmtree(app_data, ignore_errors=True)
+
+    # Schedule deletion ONLY of verified fixed-drive system program folders (never pendrive/installer media)
+    for prog_dir in {
+        target_install_dir,
+        Path(os.path.expandvars(r"%LOCALAPPDATA%\Programs\EdgeGateANPR")),
+        Path(os.path.expandvars(r"%ProgramFiles%\EdgeGateANPR")),
+    }:
+        if prog_dir is not None and prog_dir.exists() and _is_safe_system_install_dir(prog_dir):
+            try:
+                subprocess.Popen(
+                    f'cmd /c ping 127.0.0.1 -n 3 >nul & rmdir /S /Q "{prog_dir}"',
+                    shell=True,
+                    creationflags=0x08000000,
+                )
+            except Exception:
+                pass
 
     if not quiet:
         try:
+            data_note = (
+                "All program files and local site data have been removed."
+                if should_wipe_data
+                else f"Program files removed cleanly. Your database, cameras, vehicles & license remain safely preserved in:\\n{app_data}"
+            )
             ps_msg = (
                 "Add-Type -AssemblyName System.Windows.Forms; "
-                "[System.Windows.Forms.MessageBox]::Show("
-                "'EdgeGate ANPR and all local data, caches, logs, and files have been permanently removed.', "
+                f"[System.Windows.Forms.MessageBox]::Show('{data_note}', "
                 "'EdgeGate ANPR - Uninstalled', "
                 "[System.Windows.Forms.MessageBoxButtons]::OK, "
                 "[System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null"
@@ -332,16 +539,22 @@ def is_port_free(port: int) -> bool:
             return False
 
 
-def is_edgegate_running_on_port(port: int) -> bool:
+def get_running_edgegate_info(port: int) -> Optional[dict]:
+    """Return /health payload if an EdgeGate ANPR server is active on `port`, else None."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(f"http://127.0.0.1:{port}/health", timeout=1.5) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                return "Edge ANPR" in str(data.get("app", ""))
+                if "Edge ANPR" in str(data.get("app", "")):
+                    return data
     except Exception:
         pass
-    return False
+    return None
+
+
+def is_edgegate_running_on_port(port: int) -> bool:
+    return get_running_edgegate_info(port) is not None
 
 
 def identify_port_owner(port: int) -> str:
@@ -412,14 +625,34 @@ def write_server_info_files(app_data: Path, port: int, lan_ip: str, note: str) -
         pass
 
 
-def _stop_existing_edgegate_processes() -> None:
-    """Stop other EdgeGateANPR processes cleanly so upgrades reuse the exact same port."""
+def _stop_existing_edgegate_processes(port: Optional[int] = None) -> None:
+    """Stop other EdgeGateANPR / cloudflared / stale EdgeGate port-owner processes cleanly."""
     current_pid = os.getpid()
+    extra_pid: Optional[int] = None
+    if port is not None and is_edgegate_running_on_port(port):
+        try:
+            import psutil  # type: ignore
+
+            for conn in psutil.net_connections(kind="inet"):
+                if conn.laddr and conn.laddr.port == port and conn.status == "LISTEN" and conn.pid:
+                    if conn.pid != current_pid:
+                        extra_pid = int(conn.pid)
+                        break
+        except Exception:
+            pass
+
     if platform.system() == "Windows":
         try:
+            subprocess.run(
+                ["taskkill", "/F", "/IM", "cloudflared.exe", "/T"],
+                capture_output=True,
+                creationflags=0x08000000,
+                check=False,
+            )
+            kill_extra = f"; if ({extra_pid or 0} -gt 0) {{ Stop-Process -Id {extra_pid or 0} -Force -ErrorAction SilentlyContinue }}"
             ps_kill = (
                 f"Get-Process -Name 'EdgeGateANPR' -ErrorAction SilentlyContinue | "
-                f"Where-Object {{ $_.Id -ne {current_pid} }} | Stop-Process -Force"
+                f"Where-Object {{ $_.Id -ne {current_pid} }} | Stop-Process -Force{kill_extra}"
             )
             subprocess.run(
                 ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_kill],
@@ -434,7 +667,10 @@ def _stop_existing_edgegate_processes() -> None:
             import psutil  # type: ignore
 
             for proc in psutil.process_iter(["pid", "name"]):
-                if proc.info["pid"] != current_pid and "edgegate" in str(proc.info.get("name") or "").lower():
+                if proc.info["pid"] != current_pid and (
+                    proc.info["pid"] == extra_pid
+                    or "edgegate" in str(proc.info.get("name") or "").lower()
+                ):
                     proc.terminate()
         except Exception:
             pass
@@ -537,11 +773,13 @@ def resolve_and_assign_port(
     )
     lan_ip = get_lan_ip()
 
-    if is_edgegate_running_on_port(preferred):
-        if reclaim_edgegate_port:
-            _stop_existing_edgegate_processes()
-            if _wait_for_port_free(preferred, timeout=5.0):
-                note = f"Reclaimed and reused existing EdgeGate port {preferred}."
+    live_info = get_running_edgegate_info(preferred)
+    if live_info is not None:
+        running_ver = str(live_info.get("version") or "").strip()
+        if reclaim_edgegate_port or (running_ver and running_ver != APP_VERSION):
+            _stop_existing_edgegate_processes(preferred)
+            if _wait_for_port_free(preferred, timeout=6.0):
+                note = f"Stopped previous EdgeGate v{running_ver or 'unknown'} and started v{APP_VERSION} on port {preferred}."
                 if int(cfg.get("port", 0)) != preferred:
                     cfg["port"] = preferred
                     cfg["port_note"] = note
@@ -550,7 +788,7 @@ def resolve_and_assign_port(
                 if install_check and interactive and platform.system() == "Windows":
                     _show_install_notice_windows(preferred, lan_ip, note)
                 return preferred, False, note
-        note = f"EdgeGate ANPR is already active on port {preferred} (reusing)."
+        note = f"EdgeGate ANPR v{APP_VERSION} is already active on port {preferred} (reusing)."
         write_server_info_files(app_data, preferred, lan_ip, note)
         return preferred, True, note
 
@@ -568,7 +806,7 @@ def resolve_and_assign_port(
 
     owner = identify_port_owner(preferred)
     if "edgegate" in owner.lower():
-        _stop_existing_edgegate_processes()
+        _stop_existing_edgegate_processes(preferred)
         if _wait_for_port_free(preferred, timeout=5.0):
             note = f"Stopped old EdgeGate instance and reused port {preferred}."
             cfg["port"] = preferred
@@ -712,7 +950,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument(
         "--uninstall-windows",
         action="store_true",
-        help="Stop, unregister, and permanently wipe EdgeGate ANPR + local DB/cache.",
+        help="Stop, unregister, and remove EdgeGate ANPR program files (preserves DB unless --purge-data).",
+    )
+    parser.add_argument(
+        "--purge-data",
+        action="store_true",
+        help="Used with --uninstall-windows to also permanently delete local database, snapshots & config.",
+    )
+    parser.add_argument(
+        "--upgrade-check",
+        action="store_true",
+        help="Detect older install & DB, ask Admin to confirm upgrade/merge, backup old DB, and stop old server.",
     )
     parser.add_argument("--quiet", action="store_true", help="Suppress uninstall completion popup.")
     parser.add_argument("--port", type=int, default=None, help="Explicit preferred port")
@@ -730,7 +978,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.uninstall_windows:
-        return perform_windows_full_uninstall(quiet=args.quiet)
+        return perform_windows_full_uninstall(quiet=args.quiet, purge_data=args.purge_data)
+
+    if args.upgrade_check:
+        return perform_upgrade_check_and_backup(interactive=not args.no_prompt)
 
     if platform.system() == "Windows":
         try:
@@ -769,7 +1020,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     if args.install_windows:
-        _stop_existing_edgegate_processes()
+        cfg_cur = load_desktop_config(app_data)
+        _stop_existing_edgegate_processes(int(cfg_cur.get("port", DEFAULT_PORT)))
+        # Clean up any legacy Inno Setup ProgramFiles duplicate executable folder (never touches app_data!)
+        pf_dup = Path(os.path.expandvars(r"%ProgramFiles%\EdgeGateANPR"))
+        cur_dir = resolve_exe_dir().resolve()
+        if pf_dup.exists() and pf_dup.resolve() != cur_dir and _is_safe_system_install_dir(pf_dup):
+            shutil.rmtree(pf_dup, ignore_errors=True)
         exe_path = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else Path(__file__).resolve()
         register_windows_installed_app(exe_path, resolve_exe_dir())
         port, _, port_note = resolve_and_assign_port(

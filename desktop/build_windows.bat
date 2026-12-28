@@ -8,6 +8,10 @@ set "DESKTOP_DIR=%ROOT_DIR%\desktop"
 
 echo === Building EdgeGate ANPR Windows 1-Click Client Installer ===
 
+echo [0/4] Synchronizing central VERSION.json across all components...
+"%BACKEND_DIR%\.venv\Scripts\python.exe" "%ROOT_DIR%\tools\sync_version.py"
+if errorlevel 1 exit /b 1
+
 echo [1/4] Building React Web Admin Panel...
 pushd "%WEB_DIR%"
 call npm.cmd install

@@ -75,11 +75,30 @@ async def lifespan(_app: FastAPI):
     ensure_directories()
     Base.metadata.create_all(bind=engine)
     ensure_schema_migrations()
+    try:
+        import json as _json
+        from app.database import SessionLocal
+        from app.models import SystemSetting
+
+        with SessionLocal() as _db:
+            for _k, _v in (
+                ("installed_version", settings.APP_VERSION),
+                ("installed_build_date", settings.BUILD_DATE),
+            ):
+                _row = _db.query(SystemSetting).filter(SystemSetting.key == _k).first()
+                _ser = _json.dumps(_v)
+                if _row:
+                    _row.value = _ser
+                else:
+                    _db.add(SystemSetting(key=_k, value=_ser))
+            _db.commit()
+    except Exception:
+        pass
     lan_ip = get_lan_ip()
     trace_logger.log(
         "SYSTEM",
-        f"EdgeGate ANPR starting | port={settings.PORT} lan_url=http://{lan_ip}:{settings.PORT} "
-        f"logs_dir={LOGS_DIR.resolve()}",
+        f"EdgeGate ANPR v{settings.APP_VERSION} ({settings.BUILD_DATE}) starting | port={settings.PORT} "
+        f"lan_url=http://{lan_ip}:{settings.PORT} logs_dir={LOGS_DIR.resolve()}",
     )
     ws_hub.set_event_loop(asyncio.get_running_loop())
     if is_service_enabled():

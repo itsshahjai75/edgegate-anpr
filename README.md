@@ -2,11 +2,11 @@
 
 A self-contained, edge-first **ANPR + 5-Angle Company Windshield Logo + Optional Boom Barrier + Resident Alert** platform engineered for **20–25 km/h vehicle speeds**, **all vehicle classes (2-Wheeler, 3-Wheeler, 4-Wheeler, Heavy)**, and **back-to-back traffic**. All camera streams, SQLite WAL lookups, PaddleOCR/ONNX inference, 3-type image captures (`Main`, `Marked Plate & Status`, `Pure Plate`), and USB/HTTP relay triggers execute **100% locally** on the client's Edge PC (`192.168.1.x`) and stay awake **24×7** even when monitors sleep or internet drops.
 
-> ### Download Compiled Client Packages (`v2.1.7`)
+> ### Download Compiled Client Packages (`v2.1.8`)
 > Ready-to-deploy builds (Windows PC Edge System + Android Guard & Member APKs) are published under **GitHub Releases**:
-> - **[Download Windows System `EdgeGateANPR-Windows-v2.1.7.zip`](https://github.com/itsshahjai75/edgegate-anpr/releases/download/v2.1.7/EdgeGateANPR-Windows-v2.1.7.zip)** — extract and double-click **`Setup.bat`** on the client PC (pendrive-safe; `Uninstall.bat` only removes PC installation files).
-> - **[Download Guard Android App `EdgeGate-Guard-App-v2.1.7.apk`](https://github.com/itsshahjai75/edgegate-anpr/releases/download/v2.1.7/EdgeGate-Guard-App-v2.1.7.apk)** — gate monitor, Wi-Fi/Internet failover, boom barrier control, vehicle confirm/reject, PDF/Excel download & WhatsApp sharing.
-> - **[Download Member Android App `EdgeGate-Resident-App-v2.1.7.apk`](https://github.com/itsshahjai75/edgegate-anpr/releases/download/v2.1.7/EdgeGate-Resident-App-v2.1.7.apk)** — resident entry/exit logs over Gate Wi-Fi or Internet HTTPS.
+> - **[Download Windows System `EdgeGateANPR-Windows-v2.1.8.zip`](https://github.com/itsshahjai75/edgegate-anpr/releases/download/v2.1.8/EdgeGateANPR-Windows-v2.1.8.zip)** — extract and double-click **`Setup.bat`** on the client PC (detects & preserves existing DB on upgrade; `Uninstall.bat` keeps data by default).
+> - **[Download Guard Android App `EdgeGate-Guard-App-v2.1.8.apk`](https://github.com/itsshahjai75/edgegate-anpr/releases/download/v2.1.8/EdgeGate-Guard-App-v2.1.8.apk)** — gate monitor, Wi-Fi/Internet failover, boom barrier control, vehicle confirm/reject, PDF/Excel download & WhatsApp sharing.
+> - **[Download Member Android App `EdgeGate-Resident-App-v2.1.8.apk`](https://github.com/itsshahjai75/edgegate-anpr/releases/download/v2.1.8/EdgeGate-Resident-App-v2.1.8.apk)** — resident entry/exit logs over Gate Wi-Fi or Internet HTTPS.
 > - **[Download `EdgeGate_ANPR_Setup_Guide.pdf`](https://github.com/itsshahjai75/edgegate-anpr/releases/latest)** | **[All Releases](https://github.com/itsshahjai75/edgegate-anpr/releases)**
 
 > **New to EdgeGate or installing on a client site?** Follow the **[Complete DIY Step-by-Step Setup & Parameter Guide (SETUP_GUIDE.md)](SETUP_GUIDE.md)** with live UI screenshots, highlighted parameter tables (what it does, where to get it, how to set it), and FAQ. PDF manuals with all images are available in [`docs/EdgeGate_ANPR_README.pdf`](docs/EdgeGate_ANPR_README.pdf) and [`docs/EdgeGate_ANPR_Setup_Guide.pdf`](docs/EdgeGate_ANPR_Setup_Guide.pdf).

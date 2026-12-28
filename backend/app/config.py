@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import socket
+import sys
 from pathlib import Path
 
 
@@ -63,12 +65,32 @@ def get_jwt_secret() -> str:
     return generated
 
 
+def load_central_version() -> tuple[str, str]:
+    """Read single-source version & build_date from root/bundled VERSION.json."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "VERSION.json")
+    candidates.extend([BASE_DIR.parent / "VERSION.json", BASE_DIR / "VERSION.json"])
+    for path in candidates:
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                return str(data["version"]).strip(), str(data["build_date"]).strip()
+            except Exception:
+                pass
+    return "2.1.8", "2026-12-28"
+
+
+_CENTRAL_VERSION, _CENTRAL_BUILD_DATE = load_central_version()
+
+
 class Settings:
     """Runtime settings for the Edge ANPR backend."""
 
     APP_NAME: str = "Autonomous Edge ANPR & Barrier System"
-    APP_VERSION: str = "2.1.7"
-    BUILD_DATE: str = "2026-12-28"
+    APP_VERSION: str = _CENTRAL_VERSION
+    BUILD_DATE: str = _CENTRAL_BUILD_DATE
     HOST: str = os.getenv("ANPR_HOST", "0.0.0.0")
     PORT: int = int(os.getenv("ANPR_PORT", str(DEFAULT_UNCOMMON_PORT)))
 

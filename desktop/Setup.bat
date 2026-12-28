@@ -10,21 +10,27 @@ if not exist "%SRC_DIR%EdgeGateANPR.exe" (
     exit /b 1
 )
 
-echo === EdgeGate ANPR Unified Setup v2.1.7 (Desktop + Web Server + Mobile API) ===
+echo === EdgeGate ANPR Unified Setup v2.1.8 (Desktop + Web Server + Mobile API) ===
 echo Note: Existing database, cameras, vehicles, and license settings are safely preserved on upgrade.
-echo [1/4] Stopping any existing EdgeGate ANPR background process...
+echo [1/4] Checking for older EdgeGate installation ^& backing up existing data...
+"%SRC_DIR%EdgeGateANPR.exe" --upgrade-check
+if errorlevel 2 (
+    echo Setup cancelled by user. No files or data were changed.
+    exit /b 0
+)
 taskkill /F /IM EdgeGateANPR.exe /T >nul 2>&1
 taskkill /F /IM cloudflared.exe /T >nul 2>&1
 timeout /t 2 /nobreak >nul
 
-echo [2/4] Installing system files into "%INSTALL_DIR%"...
+echo [2/4] Installing v2.1.8 system files into "%INSTALL_DIR%" (preserving site data in %LOCALAPPDATA%\EdgeGateANPR)...
 if /I not "%SRC_DIR:~0,-1%"=="%INSTALL_DIR%" (
     mkdir "%INSTALL_DIR%" >nul 2>&1
+    if exist "%INSTALL_DIR%\_internal" rmdir /S /Q "%INSTALL_DIR%\_internal" >nul 2>&1
     robocopy "%SRC_DIR%." "%INSTALL_DIR%" /E /NFL /NDL /NJH /NJS /NC /NS /NP >nul
 )
 
 echo [3/4] Registering in Windows Settings (Apps ^& Features) + 24x7 background service...
-start /wait "" "%EXE_PATH%" --install-windows
+start /wait "" "%EXE_PATH%" --install-windows --no-prompt
 if errorlevel 1 (
     echo Installation pre-check failed. Please review any port prompts.
     pause

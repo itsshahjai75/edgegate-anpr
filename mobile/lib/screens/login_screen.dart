@@ -403,7 +403,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     ],
                     const SizedBox(height: 12),
                     const Text(
-                      'EdgeGate Mobile v2.1.7 · Auto-locks on Idle/Exit',
+                      'EdgeGate Mobile v2.1.8 · Auto-locks on Idle/Exit',
                       textAlign: TextAlign.center,
                       style: TextStyle(fontSize: 11, color: Colors.white54),
                     ),

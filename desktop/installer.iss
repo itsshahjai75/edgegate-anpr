@@ -2,11 +2,11 @@
 [Setup]
 AppId={{8E4C7A92-5F14-4C93-9B2D-EDGEGATEANPR1}
 AppName=EdgeGate ANPR & Boom Barrier
-AppVersion=2.1.7
+AppVersion=2.1.8
 AppPublisher=EdgeGate Security Systems
 UninstallDisplayName=EdgeGate ANPR & Boom Barrier
 UninstallDisplayIcon={app}\EdgeGateANPR.exe
-DefaultDirName={autopf}\EdgeGateANPR
+DefaultDirName={localappdata}\Programs\EdgeGateANPR
 DefaultGroupName=EdgeGate ANPR
 OutputDir=dist_installer
 OutputBaseFilename=Setup
@@ -34,16 +34,16 @@ Name: "{autodesktop}\EdgeGate ANPR"; Filename: "{app}\EdgeGateANPR.exe"; Tasks: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "EdgeGateANPR"; ValueData: """{app}\EdgeGateANPR.exe"" --headless-server --no-prompt"; Flags: uninsdeletevalue; Tasks: startupicon
 
 [Run]
-Filename: "taskkill"; Parameters: "/F /IM EdgeGateANPR.exe"; Flags: runhidden waituntilterminated
-Filename: "taskkill"; Parameters: "/F /IM cloudflared.exe"; Flags: runhidden waituntilterminated
-Filename: "{app}\EdgeGateANPR.exe"; Parameters: "--install-windows"; Flags: runhidden waituntilterminated
+Filename: "taskkill"; Parameters: "/F /IM EdgeGateANPR.exe /T"; Flags: runhidden waituntilterminated
+Filename: "taskkill"; Parameters: "/F /IM cloudflared.exe /T"; Flags: runhidden waituntilterminated
+Filename: "{app}\EdgeGateANPR.exe"; Parameters: "--upgrade-check --no-prompt"; Flags: runhidden waituntilterminated
+Filename: "{app}\EdgeGateANPR.exe"; Parameters: "--install-windows --no-prompt"; Flags: runhidden waituntilterminated
 Filename: "{app}\EdgeGateANPR.exe"; Description: "Launch EdgeGate ANPR Setup & Dashboard"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "taskkill"; Parameters: "/F /IM EdgeGateANPR.exe"; Flags: runhidden
-Filename: "taskkill"; Parameters: "/F /IM cloudflared.exe"; Flags: runhidden
+Filename: "taskkill"; Parameters: "/F /IM EdgeGateANPR.exe /T"; Flags: runhidden
+Filename: "taskkill"; Parameters: "/F /IM cloudflared.exe /T"; Flags: runhidden
 Filename: "schtasks"; Parameters: "/Delete /TN EdgeGateANPR24x7 /F"; Flags: runhidden
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{localappdata}\EdgeGateANPR"
 Type: filesandordirs; Name: "{app}"

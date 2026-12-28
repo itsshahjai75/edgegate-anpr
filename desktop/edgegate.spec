@@ -21,6 +21,9 @@ WEB_DIST = ROOT / "web" / "dist"
 PADDLEX_MODELS = ROOT / "backend" / "models" / ".paddlex"
 
 datas = []
+version_file = ROOT / "VERSION.json"
+if version_file.is_file():
+    datas.append((str(version_file), "."))
 if WEB_DIST.exists():
     datas.append((str(WEB_DIST), "web_dist"))
 if PADDLEX_MODELS.exists():
