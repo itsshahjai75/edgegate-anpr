@@ -10,11 +10,12 @@ if not exist "%SRC_DIR%EdgeGateANPR.exe" (
     exit /b 1
 )
 
-echo === EdgeGate ANPR Unified Setup v2.1.6 (Desktop + Web Server + Mobile API) ===
+echo === EdgeGate ANPR Unified Setup v2.1.7 (Desktop + Web Server + Mobile API) ===
 echo Note: Existing database, cameras, vehicles, and license settings are safely preserved on upgrade.
 echo [1/4] Stopping any existing EdgeGate ANPR background process...
-taskkill /F /IM EdgeGateANPR.exe >nul 2>&1
-taskkill /F /IM cloudflared.exe >nul 2>&1
+taskkill /F /IM EdgeGateANPR.exe /T >nul 2>&1
+taskkill /F /IM cloudflared.exe /T >nul 2>&1
+timeout /t 2 /nobreak >nul
 
 echo [2/4] Installing system files into "%INSTALL_DIR%"...
 if /I not "%SRC_DIR:~0,-1%"=="%INSTALL_DIR%" (

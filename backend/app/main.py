@@ -176,4 +176,7 @@ if WEB_DIST_DIR is not None:
             and candidate.is_file()
         ):
             return FileResponse(candidate)
-        return FileResponse(WEB_DIST_DIR / "index.html")
+        return FileResponse(
+            WEB_DIST_DIR / "index.html",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+        )
