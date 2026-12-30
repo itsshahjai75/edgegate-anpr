@@ -65,6 +65,21 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = Field(..., min_length=6, max_length=128)
 
 
+class ForgotPasswordRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=120)
+
+
+class ResetPasswordWithOtpRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=120)
+    otp: str = Field(..., min_length=4, max_length=12)
+    new_password: str = Field(..., min_length=6, max_length=128)
+
+
+class AdminResetUserPasswordRequest(BaseModel):
+    user_id: int
+    new_password: str = Field(..., min_length=6, max_length=128)
+
+
 class UserOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

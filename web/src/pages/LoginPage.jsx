@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, Globe, Lock, Server, Shield } from 'lucide-react';
+import { Eye, EyeOff, Globe, KeyRound, Lock, Server, Shield } from 'lucide-react';
 import api, {
   getSavedServerUrl,
   loadRememberedCredentials,
@@ -19,6 +19,12 @@ export default function LoginPage({ onLoginSuccess, onServerUrlChanged, logoutNo
   const [showServerConfig, setShowServerConfig] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [forgotMode, setForgotMode] = useState(false);
+  const [forgotStep, setForgotStep] = useState(1);
+  const [resetUser, setResetUser] = useState(initialRemember.username || '');
+  const [resetOtp, setResetOtp] = useState('');
+  const [resetNewPass, setResetNewPass] = useState('');
+  const [forgotMsg, setForgotMsg] = useState('');
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -43,6 +49,51 @@ export default function LoginPage({ onLoginSuccess, onServerUrlChanged, logoutNo
   const applyServerUrl = () => {
     setSavedServerUrl(serverUrl);
     if (onServerUrlChanged) onServerUrlChanged();
+  };
+
+  const handleRequestOtp = async (e) => {
+    e.preventDefault();
+    setError('');
+    setForgotMsg('');
+    setLoading(true);
+    try {
+      setSavedServerUrl(serverUrl);
+      const res = await api.post('/api/auth/forgot-password', { username: resetUser.trim() });
+      setForgotMsg(
+        res.data?.message ||
+          '6-digit OTP issued (valid 10 min). Guards/Members: ask Admin in Settings -> Password Recovery. Admin: check Webhook or password_reset_otp.txt on Gate PC.'
+      );
+      setForgotStep(2);
+    } catch (err) {
+      setError(err.response?.data?.detail || 'Failed to request recovery OTP.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyResetOtp = async (e) => {
+    e.preventDefault();
+    setError('');
+    setLoading(true);
+    try {
+      setSavedServerUrl(serverUrl);
+      const res = await api.post('/api/auth/reset-password', {
+        username: resetUser.trim(),
+        otp: resetOtp.trim(),
+        new_password: resetNewPass,
+      });
+      setUsername(resetUser.trim());
+      setPassword('');
+      setForgotMode(false);
+      setForgotStep(1);
+      setResetOtp('');
+      setResetNewPass('');
+      setForgotMsg(res.data?.message || 'Password updated cleanly. Please sign in.');
+    } catch (err) {
+      setError(err.response?.data?.detail || 'OTP verification failed.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
@@ -72,6 +123,98 @@ export default function LoginPage({ onLoginSuccess, onServerUrlChanged, logoutNo
           </div>
         )}
 
+        {forgotMsg && !error && (
+          <div className="mb-4 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200">
+            {forgotMsg}
+          </div>
+        )}
+
+        {forgotMode ? (
+          <form onSubmit={forgotStep === 1 ? handleRequestOtp : handleVerifyResetOtp} className="space-y-4">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
+                <KeyRound className="h-3.5 w-3.5" />
+                Authorized OTP Password Reset
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setForgotMode(false);
+                  setError('');
+                  setForgotStep(1);
+                }}
+                className="text-xs text-slate-400 hover:text-white underline"
+              >
+                Back to Sign In
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                Username or Registered Mobile
+              </label>
+              <input
+                type="text"
+                required
+                value={resetUser}
+                onChange={(e) => setResetUser(e.target.value)}
+                placeholder="admin or guard/resident mobile"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-emerald-500 focus:outline-none"
+              />
+            </div>
+            {forgotStep === 2 && (
+              <>
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                    6-Digit Authorization OTP
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={resetOtp}
+                    onChange={(e) => setResetOtp(e.target.value)}
+                    placeholder="Enter 6-digit OTP"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm font-mono tracking-widest text-white focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                    New Password (min 6 chars)
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={resetNewPass}
+                    onChange={(e) => setResetNewPass(e.target.value)}
+                    placeholder="Enter new password"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+              </>
+            )}
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 py-2.5 text-sm font-semibold text-slate-950 transition"
+            >
+              <KeyRound className="h-4 w-4" />
+              {loading
+                ? 'Processing...'
+                : forgotStep === 1
+                ? 'Request 6-Digit Authorization OTP'
+                : 'Verify OTP & Reset Password'}
+            </button>
+            {forgotStep === 2 && (
+              <button
+                type="button"
+                onClick={() => setForgotStep(1)}
+                className="w-full text-center text-xs text-slate-400 hover:text-slate-200 underline"
+              >
+                Request a new OTP
+              </button>
+            )}
+          </form>
+        ) : (
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
             <label className="block text-xs font-medium text-slate-300 mb-1.5">
@@ -116,7 +259,7 @@ export default function LoginPage({ onLoginSuccess, onServerUrlChanged, logoutNo
             </div>
           </div>
 
-          <div className="flex items-center justify-between text-xs">
+          <div className="flex items-center justify-between text-xs gap-2">
             <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -128,9 +271,21 @@ export default function LoginPage({ onLoginSuccess, onServerUrlChanged, logoutNo
                 }}
                 className="rounded border-slate-600 bg-slate-950 text-emerald-500"
               />
-              Remember Me (Autofill ID &amp; Password)
+              Remember Me
             </label>
-            <span className="text-[11px] text-slate-500">Auto-lock: 15m idle</span>
+            <button
+              type="button"
+              onClick={() => {
+                setResetUser(username || '');
+                setError('');
+                setForgotMsg('');
+                setForgotStep(1);
+                setForgotMode(true);
+              }}
+              className="text-sky-300 hover:text-sky-200 underline font-medium"
+            >
+              Forgot Password?
+            </button>
           </div>
 
           <button
@@ -142,6 +297,7 @@ export default function LoginPage({ onLoginSuccess, onServerUrlChanged, logoutNo
             {loading ? 'Signing in...' : 'Sign In to Gate Console'}
           </button>
         </form>
+        )}
 
         <div className="mt-5 pt-4 border-t border-slate-800">
           <button

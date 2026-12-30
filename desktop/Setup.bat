@@ -10,7 +10,7 @@ if not exist "%SRC_DIR%EdgeGateANPR.exe" (
     exit /b 1
 )
 
-echo === EdgeGate ANPR Unified Setup v2.1.8 (Desktop + Web Server + Mobile API) ===
+echo === EdgeGate ANPR Unified Setup v2.1.9 (Desktop + Web Server + Mobile API) ===
 echo Note: Existing database, cameras, vehicles, and license settings are safely preserved on upgrade.
 echo [1/4] Checking for older EdgeGate installation ^& backing up existing data...
 "%SRC_DIR%EdgeGateANPR.exe" --upgrade-check

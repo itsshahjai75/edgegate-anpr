@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'services/resident_api.dart';
 import 'services/resident_realtime.dart';
+import 'resident_toast.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -83,6 +84,7 @@ class _EdgeGateResidentAppState extends State<EdgeGateResidentApp> with WidgetsB
     return Listener(
       onPointerDown: (_) => _lastActivity = DateTime.now(),
       child: MaterialApp(
+        navigatorKey: ResidentToast.navigatorKey,
         title: 'EdgeGate Resident',
         debugShowCheckedModeBanner: false,
         theme: ThemeData.dark(useMaterial3: true).copyWith(
@@ -147,6 +149,114 @@ class _ResidentLoginScreenState extends State<ResidentLoginScreen> {
       _userCtrl.text = widget.api.savedUsername;
       _passCtrl.text = widget.api.savedPassword;
     }
+  }
+
+  Future<void> _openForgotDialog() async {
+    final idCtrl = TextEditingController(text: _userCtrl.text.trim());
+    final otpCtrl = TextEditingController();
+    final passCtrl = TextEditingController();
+    bool otpSent = false;
+    bool busy = false;
+    String info = '';
+    String err = '';
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('Forgot PIN / Password'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: idCtrl,
+                  decoration: const InputDecoration(labelText: 'Mobile Number / Username'),
+                ),
+                if (otpSent) ...[
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: otpCtrl,
+                    keyboardType: TextInputType.number,
+                    maxLength: 6,
+                    decoration: const InputDecoration(labelText: '6-Digit Admin OTP'),
+                  ),
+                  TextField(
+                    controller: passCtrl,
+                    obscureText: true,
+                    decoration: const InputDecoration(labelText: 'New PIN / Password (min 6 chars)'),
+                  ),
+                ],
+                if (info.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(info, style: const TextStyle(fontSize: 12, color: Color(0xFF10B981))),
+                  ),
+                if (err.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(err, style: const TextStyle(fontSize: 12, color: Colors.redAccent)),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+            if (!otpSent)
+              FilledButton(
+                onPressed: busy
+                    ? null
+                    : () async {
+                        setDlg(() {
+                          busy = true;
+                          err = '';
+                        });
+                        try {
+                          await widget.api.setServerUrl(_serverCtrl.text, isRemotePreset: _isRemote);
+                          final msg = await widget.api.forgotPassword(idCtrl.text);
+                          setDlg(() {
+                            otpSent = true;
+                            info = msg;
+                          });
+                        } catch (e) {
+                          setDlg(() => err = e.toString().replaceFirst('Exception: ', ''));
+                        } finally {
+                          setDlg(() => busy = false);
+                        }
+                      },
+                child: Text(busy ? 'Sending...' : 'Request OTP'),
+              )
+            else
+              FilledButton(
+                onPressed: busy
+                    ? null
+                    : () async {
+                        setDlg(() {
+                          busy = true;
+                          err = '';
+                        });
+                        try {
+                          await widget.api.resetPasswordWithOtp(idCtrl.text, otpCtrl.text, passCtrl.text);
+                          if (mounted) {
+                            _userCtrl.text = idCtrl.text.trim();
+                            _passCtrl.clear();
+                          }
+                          if (ctx.mounted) Navigator.pop(ctx);
+                        } catch (e) {
+                          setDlg(() => err = e.toString().replaceFirst('Exception: ', ''));
+                        } finally {
+                          setDlg(() => busy = false);
+                        }
+                      },
+                child: Text(busy ? 'Updating...' : 'Reset Password'),
+              ),
+          ],
+        ),
+      ),
+    );
+    idCtrl.dispose();
+    otpCtrl.dispose();
+    passCtrl.dispose();
   }
 
   Future<void> _submit() async {
@@ -273,6 +383,13 @@ class _ResidentLoginScreenState extends State<ResidentLoginScreen> {
                       FilledButton(
                         onPressed: _loading ? null : _submit,
                         child: Text(_loading ? 'Signing in...' : 'Sign In'),
+                      ),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton(
+                          onPressed: _loading ? null : _openForgotDialog,
+                          child: const Text('Forgot Password? (Reset via OTP)', style: TextStyle(fontSize: 12)),
+                        ),
                       ),
                     ],
                   ),

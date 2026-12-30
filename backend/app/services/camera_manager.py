@@ -13,6 +13,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 from urllib.parse import quote, unquote
 
@@ -37,6 +38,28 @@ from app.services.ws_hub import iso_utc_now, ws_hub
 logger = logging.getLogger(__name__)
 
 DEFAULT_HEALTH_CHECK_INTERVAL_SECONDS = 15 * 60  # 15 minutes
+
+
+def _snapshot_camera(cam: Camera) -> SimpleNamespace:
+    """Copy Camera scalar fields inside an active DB session to avoid DetachedInstanceError across threads."""
+    return SimpleNamespace(
+        id=int(cam.id),
+        name=str(cam.name or f"Camera-{cam.id}"),
+        source_url=str(cam.source_url or ""),
+        gate_name=str(cam.gate_name or "Main Gate"),
+        camera_type=str(getattr(cam, "camera_type", None) or "ENTRY"),
+        speed_profile=str(getattr(cam, "speed_profile", None) or "HIGH_SPEED_25KMH"),
+        stream_mode=str(getattr(cam, "stream_mode", None) or "AUTO_BEST"),
+        windshield_enabled=bool(getattr(cam, "windshield_enabled", False)),
+        is_active=bool(cam.is_active),
+        plate_roi_json=str(cam.plate_roi_json or '{"x": 0.1, "y": 0.5, "w": 0.8, "h": 0.4}'),
+        windshield_roi_json=str(cam.windshield_roi_json or '{"x": 0.2, "y": 0.1, "w": 0.6, "h": 0.35}'),
+        plate_confidence_threshold=float(cam.plate_confidence_threshold or 0.50),
+        logo_confidence_threshold=float(cam.logo_confidence_threshold or 0.72),
+        cooldown_seconds=int(cam.cooldown_seconds or 5),
+        barrier_driver=str(cam.barrier_driver or "NONE"),
+        barrier_config_json=str(cam.barrier_config_json or "{}"),
+    )
 
 
 def _sanitize_stream_url(url: str) -> str:
@@ -204,6 +227,10 @@ class CameraWorker:
         self._response_samples: deque[float] = deque(maxlen=30)
         self._accuracy_samples: deque[float] = deque(maxlen=30)
         self._scans_count: int = 0
+        self._skipped_count: int = 0
+        self._last_scan_at: Optional[str] = None
+        self._last_scan_status: Optional[str] = None
+        self._last_scan_error: Optional[str] = None
         self._last_sensor_open: bool = False
         self._last_sensor_poll: float = 0.0
         self._has_company_logos: bool = False
@@ -322,6 +349,10 @@ class CameraWorker:
             "avg_response_ms": avg_ms,
             "avg_accuracy": avg_acc,
             "scans_count": self._scans_count,
+            "skipped_count": self._skipped_count,
+            "last_scan_at": self._last_scan_at,
+            "last_scan_status": self._last_scan_status,
+            "last_scan_error": self._last_scan_error,
         }
 
     def _pick_approach_frame(self, target_mono: float) -> Optional[np.ndarray]:
@@ -381,6 +412,9 @@ class CameraWorker:
                 source_label=source_label,
             )
             if result and result.get("skipped_non_vehicle"):
+                self._skipped_count += 1
+                self._last_scan_status = "IGNORED_NON_VEHICLE"
+                self._last_scan_error = None
                 # Vehicle tracked in ROI but frame was blurred/entering -> allow quick retry (~2.2s instead of 12s)
                 self._last_heartbeat_scan_mono = max(0.0, time.monotonic() - 9.8)
             if (
@@ -397,9 +431,16 @@ class CameraWorker:
                 if conf > 0:
                     self._accuracy_samples.append(conf)
                 self._scans_count += 1
+                self._last_scan_at = iso_utc_now()
+                self._last_scan_status = str(result.get("scan_status") or "LOGGED")
+                self._last_scan_error = None
                 ws_hub.broadcast_threadsafe("camera_status", self.get_status())
         except Exception as exc:
-            logger.debug("Async scan worker error for Cam#%s: %s", self.camera_id, exc)
+            err_msg = f"{type(exc).__name__}: {exc}"
+            self._last_scan_error = err_msg
+            logger.warning("Async scan worker error for Cam#%s: %s", self.camera_id, err_msg)
+            trace_logger.log("SCAN_ERROR", f"Cam#{self.camera_id} scan error: {err_msg}", level="ERROR")
+            ws_hub.broadcast_threadsafe("camera_status", self.get_status())
         finally:
             self._scan_busy.clear()
 
@@ -466,7 +507,8 @@ class CameraWorker:
                     continue
 
                 with SessionLocal() as db:
-                    cam = db.query(Camera).filter(Camera.id == self.camera_id).first()
+                    cam_row = db.query(Camera).filter(Camera.id == self.camera_id).first()
+                    cam = _snapshot_camera(cam_row) if cam_row is not None else None
 
                 if cam is None or not cam.is_active:
                     self._clear_buffers()
@@ -611,7 +653,8 @@ class CameraWorker:
                         if now - last_db_refresh >= 1.5:
                             last_db_refresh = now
                             with SessionLocal() as db:
-                                fresh_cam = db.query(Camera).filter(Camera.id == self.camera_id).first()
+                                cam_row = db.query(Camera).filter(Camera.id == self.camera_id).first()
+                                fresh_cam = _snapshot_camera(cam_row) if cam_row is not None else None
                                 if fresh_cam is not None:
                                     from app.models import Company
 
@@ -669,10 +712,10 @@ class CameraWorker:
                                 not self._scan_busy.is_set()
                                 and (now - self._last_heartbeat_scan_mono) >= 12.0
                             ):
-                                # Periodic safety check: catches stationary/slow vehicles waiting at the gate
+                                # Periodic safety check: catches stationary/slow/night vehicles waiting at the gate
                                 self._last_heartbeat_scan_mono = now
                                 roi_crop = crop_normalized_roi(frame, plate_roi)
-                                if ROIMotionDetector.compute_vehicle_focus_score(roi_crop) >= 18.0:
+                                if ROIMotionDetector.compute_vehicle_focus_score(roi_crop) >= 10.0:
                                     self._scan_busy.set()
                                     self._scan_busy_since = now
                                     self._scan_executor.submit(

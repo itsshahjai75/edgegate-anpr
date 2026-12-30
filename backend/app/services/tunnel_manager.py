@@ -235,56 +235,100 @@ class TunnelManager:
     def start_quick(self) -> dict[str, Any]:
         """Start an instant zero-config Quick Tunnel (https://*.trycloudflare.com) without requiring an account."""
         self.stop()
-        with self._lock:
-            _, _, setup_completed, _ = self._get_db_state()
-            if not setup_completed:
-                raise RuntimeError(
-                    "Security block: Create the Admin account in First-Time Setup before enabling remote internet access."
-                )
-            binary = self.find_cloudflared_binary()
-            if not binary:
+        _, _, setup_completed, _ = self._get_db_state()
+        if not setup_completed:
+            raise RuntimeError(
+                "Security block: Create the Admin account in First-Time Setup before enabling remote internet access."
+            )
+        binary = self.find_cloudflared_binary()
+        if not binary:
+            with self._lock:
                 self._last_error = "cloudflared binary not installed. Click 'Auto-Install cloudflared' first."
-                raise RuntimeError(self._last_error)
+                err_msg = self._last_error
+            raise RuntimeError(err_msg)
 
-            local_target = f"http://127.0.0.1:{settings.PORT}"
-            creationflags = 0x08000000 if os.name == "nt" else 0
-            self._recent_logs.clear()
-            self._last_error = None
-            self._quick_url = ""
-            self._mode = "quick"
-            self._proc = subprocess.Popen(
-                [binary, "tunnel", "--no-autoupdate", "--url", local_target],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=creationflags,
+        local_target = f"http://127.0.0.1:{settings.PORT}"
+        creationflags = 0x08000000 if os.name == "nt" else 0
+        # Try HTTP/2 (TCP 443) first so ISP/router UDP-7844 QUIC blocks never cause silent failures
+        for proto in ("http2", "auto"):
+            with self._lock:
+                self._recent_logs.clear()
+                self._last_error = None
+                self._quick_url = ""
+                self._mode = "quick"
+                proc_ref = subprocess.Popen(
+                    [binary, "tunnel", "--no-autoupdate", "--protocol", proto, "--url", local_target],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=creationflags,
+                )
+                self._proc = proc_ref
+                self._reader_thread = threading.Thread(
+                    target=self._pump_output,
+                    args=(proc_ref, ""),
+                    name="cloudflared-quick-reader",
+                    daemon=True,
+                )
+                self._reader_thread.start()
+
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline:
+                with self._lock:
+                    if self._quick_url:
+                        break
+                    exited = proc_ref.poll() is not None
+                if exited:
+                    break
+                time.sleep(0.25)
+
+            with self._lock:
+                found_url = bool(self._quick_url)
+                exited = proc_ref.poll() is not None
+
+            if found_url:
+                break
+            if exited and proto == "http2":
+                continue
+            if not found_url and exited:
+                break
+            if proto == "auto":
+                break
+            if proc_ref.poll() is None:
+                try:
+                    proc_ref.terminate()
+                    proc_ref.wait(timeout=2.0)
+                except Exception:
+                    pass
+
+        with self._lock:
+            final_url = self._quick_url
+            logs_tail = list(self._recent_logs)[-4:]
+            err_hint = self._last_error or (" | ".join(logs_tail) if logs_tail else "")
+            proc_ref = self._proc
+            rc = proc_ref.poll() if proc_ref is not None else None
+            if not final_url and proc_ref is not None and rc is not None:
+                self._proc = None
+
+        if not final_url:
+            detail = (
+                "Cloudflare Quick Tunnel failed to establish a public URL"
+                + (f" (exit code {rc})" if rc is not None else "")
+                + (f": {err_hint}" if err_hint else ". Check internet access, firewall/antivirus, or try a Token Tunnel.")
             )
-            self._reader_thread = threading.Thread(
-                target=self._pump_output,
-                args=(self._proc, ""),
-                name="cloudflared-quick-reader",
-                daemon=True,
-            )
-            self._reader_thread.start()
+            with self._lock:
+                self._last_error = detail[:400]
+                err_out = self._last_error
+            self._upsert_setting("cloudflare_enabled", False)
+            trace_logger.log("TUNNEL", err_out, level="ERROR")
+            raise RuntimeError(err_out)
 
         self._upsert_setting("cloudflare_mode", "quick")
         self._upsert_setting("cloudflare_enabled", True)
-
-        # Wait briefly for cloudflared to print the generated trycloudflare.com HTTPS URL
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            with self._lock:
-                if self._quick_url:
-                    break
-                if self._proc is None or self._proc.poll() is not None:
-                    break
-            time.sleep(0.25)
-
-        if self._quick_url:
-            self._upsert_setting("cloudflare_public_hostname", self._quick_url)
-            trace_logger.log("TUNNEL", f"Instant internet tunnel ready: {self._quick_url} -> 127.0.0.1:{settings.PORT}")
+        self._upsert_setting("cloudflare_public_hostname", final_url)
+        trace_logger.log("TUNNEL", f"Instant internet tunnel ready: {final_url} -> 127.0.0.1:{settings.PORT}")
         return self.get_status()
 
     def start(self) -> dict[str, Any]:
@@ -343,6 +387,19 @@ class TunnelManager:
                 f"Started cloudflared tunnel -> local_target={local_target} "
                 f"hostname={hostname or 'dashboard-managed'} pid={self._proc.pid}",
             )
+            proc_ref = self._proc
+
+        # Verify cloudflared does not exit immediately due to invalid token or network failure
+        time.sleep(1.5)
+        with self._lock:
+            rc = proc_ref.poll()
+            if rc is not None:
+                logs_tail = list(self._recent_logs)[-4:]
+                err_hint = self._last_error or (" | ".join(logs_tail) if logs_tail else f"exit code {rc}")
+                self._proc = None
+                self._last_error = f"Cloudflare Tunnel exited immediately (code={rc}): {err_hint}"[:400]
+                trace_logger.log("TUNNEL", self._last_error, level="ERROR")
+                raise RuntimeError(self._last_error)
             return self._build_status_locked()
 
     def _pump_output(self, proc: subprocess.Popen[str], secret_token: str) -> None:
@@ -360,7 +417,8 @@ class TunnelManager:
                     self._quick_url = m.group(1)
             with self._lock:
                 self._recent_logs.append(line)
-            if "ERR" in line or "error" in line.lower():
+            low_line = line.lower()
+            if "err" in low_line or "error" in low_line or "failed" in low_line or "unable to" in low_line:
                 with self._lock:
                     self._last_error = line[:300]
                 trace_logger.log("TUNNEL", line[:300], level="WARN")

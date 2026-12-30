@@ -22,6 +22,7 @@ from app.config import BASE_DIR, LOGS_DIR, ensure_directories, get_lan_ip, setti
 from app.database import Base, SessionLocal, engine, ensure_schema_migrations
 from app.models import AuditLog
 from app.routers import (
+    agent,
     analysis,
     auth,
     barrier,
@@ -69,10 +70,29 @@ def resolve_web_dist_dir() -> Path | None:
     return None
 
 
+def _boost_self_priority() -> str:
+    """Elevate EdgeGate's own process priority safely without terminating other vendor services."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            ok = ctypes.windll.kernel32.SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS)
+            return "ABOVE_NORMAL" if ok else "DEFAULT"
+        if hasattr(os, "nice"):
+            os.nice(-5)
+            return "NICE_-5"
+    except Exception:
+        pass
+    return "DEFAULT"
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Initialize SQLite WAL DB, migrations, 90d retention, camera threads, and optional tunnel."""
     ensure_directories()
+    prio = _boost_self_priority()
     Base.metadata.create_all(bind=engine)
     ensure_schema_migrations()
     try:
@@ -97,7 +117,7 @@ async def lifespan(_app: FastAPI):
     lan_ip = get_lan_ip()
     trace_logger.log(
         "SYSTEM",
-        f"EdgeGate ANPR v{settings.APP_VERSION} ({settings.BUILD_DATE}) starting | port={settings.PORT} "
+        f"EdgeGate ANPR v{settings.APP_VERSION} ({settings.BUILD_DATE}) starting | priority={prio} port={settings.PORT} "
         f"lan_url=http://{lan_ip}:{settings.PORT} logs_dir={LOGS_DIR.resolve()}",
     )
     ws_hub.set_event_loop(asyncio.get_running_loop())
@@ -154,6 +174,7 @@ app.include_router(settings_router.router)
 app.include_router(logs_router.router)
 app.include_router(license_router.router)
 app.include_router(tunnel.router)
+app.include_router(agent.router)
 app.include_router(ws.router)
 
 

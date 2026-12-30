@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/anpr_models.dart';
+import '../widgets/app_toast.dart';
 
 const _weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
@@ -262,25 +263,29 @@ class ApiService {
   }
 
   Future<AuthTokenResponse> setupAdmin(String username, String password) async {
-    final res = await http.post(
-      Uri.parse('$_serverUrl/api/auth/setup'),
-      headers: _headers(),
-      body: jsonEncode({'username': username, 'password': password}),
-    );
-    final data = AuthTokenResponse.fromJson(_decodeResponse(res) as Map<String, dynamic>);
-    await setToken(data.accessToken);
-    return data;
+    return AppToast.track('Creating Admin account...', 'Admin setup complete', () async {
+      final res = await http.post(
+        Uri.parse('$_serverUrl/api/auth/setup'),
+        headers: _headers(),
+        body: jsonEncode({'username': username, 'password': password}),
+      );
+      final data = AuthTokenResponse.fromJson(_decodeResponse(res) as Map<String, dynamic>);
+      await setToken(data.accessToken);
+      return data;
+    });
   }
 
   Future<AuthTokenResponse> login(String username, String password) async {
-    final res = await http.post(
-      Uri.parse('$_serverUrl/api/auth/login'),
-      headers: _headers(),
-      body: jsonEncode({'username': username, 'password': password}),
-    );
-    final data = AuthTokenResponse.fromJson(_decodeResponse(res) as Map<String, dynamic>);
-    await setToken(data.accessToken);
-    return data;
+    return AppToast.track('Signing in...', 'Signed in', () async {
+      final res = await http.post(
+        Uri.parse('$_serverUrl/api/auth/login'),
+        headers: _headers(),
+        body: jsonEncode({'username': username, 'password': password}),
+      );
+      final data = AuthTokenResponse.fromJson(_decodeResponse(res) as Map<String, dynamic>);
+      await setToken(data.accessToken);
+      return data;
+    });
   }
 
   Future<UserProfile> getMe() async {
@@ -292,15 +297,45 @@ class ApiService {
   }
 
   Future<void> changePassword(String currentPassword, String newPassword) async {
-    final res = await http.post(
-      Uri.parse('$_serverUrl/api/auth/change-password'),
-      headers: _headers(),
-      body: jsonEncode({
-        'current_password': currentPassword,
-        'new_password': newPassword,
-      }),
-    );
-    _decodeResponse(res);
+    return AppToast.track('Updating password...', 'Password updated successfully', () async {
+      final res = await http.post(
+        Uri.parse('$_serverUrl/api/auth/change-password'),
+        headers: _headers(),
+        body: jsonEncode({
+          'current_password': currentPassword,
+          'new_password': newPassword,
+        }),
+      );
+      _decodeResponse(res);
+    });
+  }
+
+  Future<String> forgotPassword(String username) async {
+    return AppToast.track('Requesting authorization OTP...', 'OTP issued (valid 10 min)', () async {
+      final res = await http.post(
+        Uri.parse('$_serverUrl/api/auth/forgot-password'),
+        headers: _headers(),
+        body: jsonEncode({'username': username.trim()}),
+      );
+      final map = _decodeResponse(res) as Map<String, dynamic>;
+      return (map['message'] ?? 'OTP issued').toString();
+    });
+  }
+
+  Future<String> resetPasswordWithOtp(String username, String otp, String newPassword) async {
+    return AppToast.track('Verifying OTP & resetting password...', 'Password reset successfully', () async {
+      final res = await http.post(
+        Uri.parse('$_serverUrl/api/auth/reset-password'),
+        headers: _headers(),
+        body: jsonEncode({
+          'username': username.trim(),
+          'otp': otp.trim(),
+          'new_password': newPassword,
+        }),
+      );
+      final map = _decodeResponse(res) as Map<String, dynamic>;
+      return (map['message'] ?? 'Password reset').toString();
+    });
   }
 
   // --- Vehicles CRUD ---
@@ -320,42 +355,50 @@ class ApiService {
     String? companyName,
     String vehicleType = 'Car',
   }) async {
-    final res = await http.post(
-      Uri.parse('$_serverUrl/api/vehicles'),
-      headers: _headers(),
-      body: jsonEncode({
-        'plate_number': plateNumber,
-        'owner_name': ownerName,
-        'company_name': companyName,
-        'vehicle_type': vehicleType,
-      }),
-    );
-    _decodeResponse(res);
+    return AppToast.track('Saving vehicle...', 'Vehicle added', () async {
+      final res = await http.post(
+        Uri.parse('$_serverUrl/api/vehicles'),
+        headers: _headers(),
+        body: jsonEncode({
+          'plate_number': plateNumber,
+          'owner_name': ownerName,
+          'company_name': companyName,
+          'vehicle_type': vehicleType,
+        }),
+      );
+      _decodeResponse(res);
+    });
   }
 
   Future<void> updateVehicle(int id, Map<String, dynamic> updates) async {
-    final res = await http.put(
-      Uri.parse('$_serverUrl/api/vehicles/$id'),
-      headers: _headers(),
-      body: jsonEncode(updates),
-    );
-    _decodeResponse(res);
+    return AppToast.track('Updating vehicle...', 'Vehicle updated', () async {
+      final res = await http.put(
+        Uri.parse('$_serverUrl/api/vehicles/$id'),
+        headers: _headers(),
+        body: jsonEncode(updates),
+      );
+      _decodeResponse(res);
+    });
   }
 
   Future<void> toggleVehicle(int id) async {
-    final res = await http.patch(
-      Uri.parse('$_serverUrl/api/vehicles/$id/toggle'),
-      headers: _headers(jsonBody: false),
-    );
-    _decodeResponse(res);
+    return AppToast.track('Updating vehicle status...', 'Vehicle status updated', () async {
+      final res = await http.patch(
+        Uri.parse('$_serverUrl/api/vehicles/$id/toggle'),
+        headers: _headers(jsonBody: false),
+      );
+      _decodeResponse(res);
+    });
   }
 
   Future<void> deleteVehicle(int id) async {
-    final res = await http.delete(
-      Uri.parse('$_serverUrl/api/vehicles/$id'),
-      headers: _headers(jsonBody: false),
-    );
-    _decodeResponse(res);
+    return AppToast.track('Deleting vehicle...', 'Vehicle deleted', () async {
+      final res = await http.delete(
+        Uri.parse('$_serverUrl/api/vehicles/$id'),
+        headers: _headers(jsonBody: false),
+      );
+      _decodeResponse(res);
+    });
   }
 
   // --- Companies & 5-Angle Logos ---
@@ -370,43 +413,51 @@ class ApiService {
   }
 
   Future<void> createCompany(String name, String description) async {
-    final res = await http.post(
-      Uri.parse('$_serverUrl/api/companies'),
-      headers: _headers(),
-      body: jsonEncode({'name': name, 'description': description}),
-    );
-    _decodeResponse(res);
+    return AppToast.track('Saving company...', 'Company created', () async {
+      final res = await http.post(
+        Uri.parse('$_serverUrl/api/companies'),
+        headers: _headers(),
+        body: jsonEncode({'name': name, 'description': description}),
+      );
+      _decodeResponse(res);
+    });
   }
 
   Future<void> uploadCompanyLogo(int companyId, String filePath, {String? angleLabel}) async {
-    final req = http.MultipartRequest(
-      'POST',
-      Uri.parse('$_serverUrl/api/companies/$companyId/images'),
-    );
-    req.headers['Authorization'] = 'Bearer $_token';
-    if (angleLabel != null && angleLabel.isNotEmpty) {
-      req.fields['angle_label'] = angleLabel;
-    }
-    req.files.add(await http.MultipartFile.fromPath('files', filePath));
-    final streamed = await req.send();
-    final res = await http.Response.fromStream(streamed);
-    _decodeResponse(res);
+    return AppToast.track('Uploading logo image...', 'Logo uploaded', () async {
+      final req = http.MultipartRequest(
+        'POST',
+        Uri.parse('$_serverUrl/api/companies/$companyId/images'),
+      );
+      req.headers['Authorization'] = 'Bearer $_token';
+      if (angleLabel != null && angleLabel.isNotEmpty) {
+        req.fields['angle_label'] = angleLabel;
+      }
+      req.files.add(await http.MultipartFile.fromPath('files', filePath));
+      final streamed = await req.send();
+      final res = await http.Response.fromStream(streamed);
+      _decodeResponse(res);
+    });
   }
 
   Future<void> deleteCompanyLogoImage(int companyId, int imageId) async {
-    final res = await http.delete(
-      Uri.parse('$_serverUrl/api/companies/$companyId/images/$imageId'),
-      headers: _headers(jsonBody: false),
-    );
-    _decodeResponse(res);
+    return AppToast.track('Deleting logo image...', 'Logo deleted', () async {
+      final res = await http.delete(
+        Uri.parse('$_serverUrl/api/companies/$companyId/images/$imageId'),
+        headers: _headers(jsonBody: false),
+      );
+      _decodeResponse(res);
+    });
   }
 
   Future<void> deleteCompany(int companyId) async {
-    final res = await http.delete(
-      Uri.parse('$_serverUrl/api/companies/$companyId'),
-      headers: _headers(jsonBody: false),
-    );
-    _decodeResponse(res);
+    return AppToast.track('Deleting company...', 'Company deleted', () async {
+      final res = await http.delete(
+        Uri.parse('$_serverUrl/api/companies/$companyId'),
+        headers: _headers(jsonBody: false),
+      );
+      _decodeResponse(res);
+    });
   }
 
   // --- Cameras, ROIs & Barrier ---
@@ -421,21 +472,25 @@ class ApiService {
   }
 
   Future<void> createCamera(Map<String, dynamic> payload) async {
-    final res = await http.post(
-      Uri.parse('$_serverUrl/api/cameras'),
-      headers: _headers(),
-      body: jsonEncode(payload),
-    );
-    _decodeResponse(res);
+    return AppToast.track('Adding camera...', 'Camera added', () async {
+      final res = await http.post(
+        Uri.parse('$_serverUrl/api/cameras'),
+        headers: _headers(),
+        body: jsonEncode(payload),
+      );
+      _decodeResponse(res);
+    });
   }
 
   Future<void> updateCamera(int id, Map<String, dynamic> payload) async {
-    final res = await http.put(
-      Uri.parse('$_serverUrl/api/cameras/$id'),
-      headers: _headers(),
-      body: jsonEncode(payload),
-    );
-    _decodeResponse(res);
+    return AppToast.track('Updating camera...', 'Camera updated', () async {
+      final res = await http.put(
+        Uri.parse('$_serverUrl/api/cameras/$id'),
+        headers: _headers(),
+        body: jsonEncode(payload),
+      );
+      _decodeResponse(res);
+    });
   }
 
   Future<void> updateCameraRoi(
@@ -443,52 +498,66 @@ class ApiService {
     required RoiBoxModel plateRoi,
     required RoiBoxModel windshieldRoi,
   }) async {
-    final res = await http.patch(
-      Uri.parse('$_serverUrl/api/cameras/$id/roi'),
-      headers: _headers(),
-      body: jsonEncode({
-        'plate_roi': plateRoi.toJson(),
-        'windshield_roi': windshieldRoi.toJson(),
-      }),
-    );
-    _decodeResponse(res);
+    return AppToast.track('Saving ROI boundaries...', 'ROI saved', () async {
+      final res = await http.patch(
+        Uri.parse('$_serverUrl/api/cameras/$id/roi'),
+        headers: _headers(),
+        body: jsonEncode({
+          'plate_roi': plateRoi.toJson(),
+          'windshield_roi': windshieldRoi.toJson(),
+        }),
+      );
+      _decodeResponse(res);
+    });
   }
 
   Future<Map<String, dynamic>> testCamera(int id) async {
-    final res = await http.post(
-      Uri.parse('$_serverUrl/api/cameras/$id/test'),
-      headers: _headers(jsonBody: false),
-    );
-    return _decodeResponse(res) as Map<String, dynamic>;
+    return AppToast.track('Testing camera stream...', 'Camera test completed', () async {
+      final res = await http.post(
+        Uri.parse('$_serverUrl/api/cameras/$id/test'),
+        headers: _headers(jsonBody: false),
+      );
+      final map = _decodeResponse(res) as Map<String, dynamic>;
+      if (map['connected'] == false) {
+        throw ApiException(502, (map['error'] ?? 'Camera stream unreachable').toString());
+      }
+      return map;
+    });
   }
 
   Future<CameraModel> toggleCamera(int id) async {
-    final res = await http.patch(
-      Uri.parse('$_serverUrl/api/cameras/$id/toggle'),
-      headers: _headers(jsonBody: false),
-    );
-    return CameraModel.fromJson(_decodeResponse(res) as Map<String, dynamic>);
+    return AppToast.track('Updating camera status...', 'Camera status updated', () async {
+      final res = await http.patch(
+        Uri.parse('$_serverUrl/api/cameras/$id/toggle'),
+        headers: _headers(jsonBody: false),
+      );
+      return CameraModel.fromJson(_decodeResponse(res) as Map<String, dynamic>);
+    });
   }
 
   Future<Map<String, dynamic>> checkAllCameras() async {
-    final res = await http.post(
-      Uri.parse('$_serverUrl/api/cameras/check-all'),
-      headers: _headers(jsonBody: false),
-    );
-    return _decodeResponse(res) as Map<String, dynamic>;
+    return AppToast.track('Checking all cameras...', 'Camera check finished', () async {
+      final res = await http.post(
+        Uri.parse('$_serverUrl/api/cameras/check-all'),
+        headers: _headers(jsonBody: false),
+      );
+      return _decodeResponse(res) as Map<String, dynamic>;
+    });
   }
 
   Future<Map<String, dynamic>> toggleService({bool? enabled, String? action, String reason = ''}) async {
-    final res = await http.post(
-      Uri.parse('$_serverUrl/api/system/service/toggle'),
-      headers: _headers(),
-      body: jsonEncode({
-        if (action != null) 'action': action,
-        if (enabled != null) 'enabled': enabled,
-        'reason': reason,
-      }),
-    );
-    return _decodeResponse(res) as Map<String, dynamic>;
+    return AppToast.track('Updating EdgeGate service...', 'Service state updated', () async {
+      final res = await http.post(
+        Uri.parse('$_serverUrl/api/system/service/toggle'),
+        headers: _headers(),
+        body: jsonEncode({
+          if (action != null) 'action': action,
+          if (enabled != null) 'enabled': enabled,
+          'reason': reason,
+        }),
+      );
+      return _decodeResponse(res) as Map<String, dynamic>;
+    });
   }
 
   Future<Map<String, dynamic>> getRuntimeStatus() async {
@@ -500,27 +569,33 @@ class ApiService {
   }
 
   Future<Map<String, dynamic>> restartService() async {
-    final res = await http.post(
-      Uri.parse('$_serverUrl/api/system/restart'),
-      headers: _headers(jsonBody: false),
-    );
-    return _decodeResponse(res) as Map<String, dynamic>;
+    return AppToast.track('Restarting EdgeGate & clearing cache...', 'Fresh restart triggered', () async {
+      final res = await http.post(
+        Uri.parse('$_serverUrl/api/system/restart'),
+        headers: _headers(jsonBody: false),
+      );
+      return _decodeResponse(res) as Map<String, dynamic>;
+    });
   }
 
   Future<Map<String, dynamic>> clearSystemCaches() async {
-    final res = await http.post(
-      Uri.parse('$_serverUrl/api/system/cache/clear'),
-      headers: _headers(jsonBody: false),
-    );
-    return _decodeResponse(res) as Map<String, dynamic>;
+    return AppToast.track('Clearing runtime caches...', 'Caches cleared', () async {
+      final res = await http.post(
+        Uri.parse('$_serverUrl/api/system/cache/clear'),
+        headers: _headers(jsonBody: false),
+      );
+      return _decodeResponse(res) as Map<String, dynamic>;
+    });
   }
 
   Future<void> deleteCamera(int id) async {
-    final res = await http.delete(
-      Uri.parse('$_serverUrl/api/cameras/$id'),
-      headers: _headers(jsonBody: false),
-    );
-    _decodeResponse(res);
+    return AppToast.track('Deleting camera...', 'Camera deleted', () async {
+      final res = await http.delete(
+        Uri.parse('$_serverUrl/api/cameras/$id'),
+        headers: _headers(jsonBody: false),
+      );
+      _decodeResponse(res);
+    });
   }
 
   Future<List<BarrierStateModel>> getBarrierStatuses() async {
@@ -533,12 +608,21 @@ class ApiService {
   }
 
   Future<void> triggerBarrier(int cameraId, String action) async {
-    final res = await http.post(
-      Uri.parse('$_serverUrl/api/barrier/$cameraId/$action'),
-      headers: _headers(),
-      body: jsonEncode({'auto_close': true}),
+    return AppToast.track(
+      'Sending barrier ${action.toUpperCase()}...',
+      'Barrier ${action.toUpperCase()} executed',
+      () async {
+        final res = await http.post(
+          Uri.parse('$_serverUrl/api/barrier/$cameraId/$action'),
+          headers: _headers(),
+          body: jsonEncode({'auto_close': true}),
+        );
+        final map = _decodeResponse(res);
+        if (map is Map<String, dynamic> && map['status'] == 'ERROR') {
+          throw ApiException(502, (map['error'] ?? 'Barrier relay failed').toString());
+        }
+      },
     );
-    _decodeResponse(res);
   }
 
   Future<List<ScanEventModel>> listScans({int limit = 30}) async {
@@ -551,19 +635,23 @@ class ApiService {
   }
 
   Future<ScanEventModel> confirmScan(int scanId) async {
-    final res = await http.post(
-      Uri.parse('$_serverUrl/api/scans/$scanId/confirm'),
-      headers: _headers(jsonBody: false),
-    );
-    return ScanEventModel.fromJson(_decodeResponse(res) as Map<String, dynamic>);
+    return AppToast.track('Approving & opening barrier...', 'Entry approved', () async {
+      final res = await http.post(
+        Uri.parse('$_serverUrl/api/scans/$scanId/confirm'),
+        headers: _headers(jsonBody: false),
+      );
+      return ScanEventModel.fromJson(_decodeResponse(res) as Map<String, dynamic>);
+    });
   }
 
   Future<ScanEventModel> rejectScan(int scanId) async {
-    final res = await http.post(
-      Uri.parse('$_serverUrl/api/scans/$scanId/reject'),
-      headers: _headers(jsonBody: false),
-    );
-    return ScanEventModel.fromJson(_decodeResponse(res) as Map<String, dynamic>);
+    return AppToast.track('Rejecting vehicle entry...', 'Entry rejected', () async {
+      final res = await http.post(
+        Uri.parse('$_serverUrl/api/scans/$scanId/reject'),
+        headers: _headers(jsonBody: false),
+      );
+      return ScanEventModel.fromJson(_decodeResponse(res) as Map<String, dynamic>);
+    });
   }
 
   Future<Map<String, dynamic>> getAnalysisReport({
@@ -606,12 +694,14 @@ class ApiService {
   }
 
   Future<String> saveReportToDownloads(String filename, String mimeType, Uint8List bytes) async {
-    final saved = await _shareChannel.invokeMethod<String>('saveToDownloads', {
-      'filename': filename,
-      'mimeType': mimeType,
-      'bytes': bytes,
+    return AppToast.track('Saving report to Downloads...', 'Saved to Downloads', () async {
+      final saved = await _shareChannel.invokeMethod<String>('saveToDownloads', {
+        'filename': filename,
+        'mimeType': mimeType,
+        'bytes': bytes,
+      });
+      return saved ?? filename;
     });
-    return saved ?? filename;
   }
 
   Future<void> shareReportFile(
@@ -621,19 +711,23 @@ class ApiService {
     String text = '',
     bool whatsappOnly = false,
   }) async {
-    await _shareChannel.invokeMethod('shareFile', {
-      'filename': filename,
-      'mimeType': mimeType,
-      'bytes': bytes,
-      'text': text,
-      'whatsappOnly': whatsappOnly,
+    return AppToast.track('Preparing report to share...', 'Share sheet opened', () async {
+      await _shareChannel.invokeMethod('shareFile', {
+        'filename': filename,
+        'mimeType': mimeType,
+        'bytes': bytes,
+        'text': text,
+        'whatsappOnly': whatsappOnly,
+      });
     });
   }
 
   Future<void> shareReportText(String text, {bool whatsappOnly = false}) async {
-    await _shareChannel.invokeMethod('shareText', {
-      'text': text,
-      'whatsappOnly': whatsappOnly,
+    return AppToast.track('Opening share sheet...', 'Summary ready to share', () async {
+      await _shareChannel.invokeMethod('shareText', {
+        'text': text,
+        'whatsappOnly': whatsappOnly,
+      });
     });
   }
 
@@ -648,11 +742,13 @@ class ApiService {
   }
 
   Future<SystemSettingsModel> updateSettings(Map<String, dynamic> updates) async {
-    final res = await http.put(
-      Uri.parse('$_serverUrl/api/settings'),
-      headers: _headers(),
-      body: jsonEncode(updates),
-    );
-    return SystemSettingsModel.fromJson(_decodeResponse(res) as Map<String, dynamic>);
+    return AppToast.track('Saving settings...', 'Settings updated', () async {
+      final res = await http.put(
+        Uri.parse('$_serverUrl/api/settings'),
+        headers: _headers(),
+        body: jsonEncode(updates),
+      );
+      return SystemSettingsModel.fromJson(_decodeResponse(res) as Map<String, dynamic>);
+    });
   }
 }

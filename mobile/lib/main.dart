@@ -11,6 +11,7 @@ import 'screens/vehicles_screen.dart';
 import 'services/api_service.dart';
 import 'services/notification_service.dart';
 import 'services/ws_service.dart';
+import 'widgets/app_toast.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -309,6 +310,7 @@ class _EdgeGateAppState extends State<EdgeGateApp> with WidgetsBindingObserver {
       onPointerDown: (_) => _bumpActivity(),
       onPointerMove: (_) => _bumpActivity(),
       child: MaterialApp(
+        navigatorKey: AppToast.navigatorKey,
         title: 'EdgeGate ANPR',
         debugShowCheckedModeBanner: false,
         theme: theme,

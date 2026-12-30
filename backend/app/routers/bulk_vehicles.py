@@ -5,7 +5,10 @@ from __future__ import annotations
 import csv
 import io
 import re
-from typing import Literal, Optional
+import threading
+import time
+import uuid
+from typing import Any, Callable, Literal, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
@@ -14,7 +17,7 @@ from openpyxl.styles import Font, PatternFill
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.database import get_db
+from app.database import SessionLocal, get_db
 from app.models import AuditLog, BulkUploadBatch, BulkUploadItem, ResidentProfile, User, Vehicle
 from app.schemas import normalize_plate_text, validate_plate_syntax
 from app.security import get_current_user, get_current_user_media, hash_password
@@ -26,6 +29,27 @@ router = APIRouter(prefix="/api/vehicles/bulk", tags=["Bulk Excel & CSV Import"]
 
 MOBILE_RE = re.compile(r"^\+?\d[\d\s\-]{5,18}$")
 LOOKS_LIKE_PLATE_RE = re.compile(r"^[A-Z0-9\-\s]{4,24}$")
+
+_BULK_JOBS_LOCK = threading.Lock()
+_BULK_JOBS: dict[str, dict[str, Any]] = {}
+
+
+def _set_bulk_job(job_id: str, **updates: Any) -> dict[str, Any]:
+    with _BULK_JOBS_LOCK:
+        job = _BULK_JOBS.setdefault(job_id, {"job_id": job_id, "created_at": time.monotonic()})
+        job.update(updates)
+        # Prune finished jobs older than 30 minutes
+        now_m = time.monotonic()
+        stale = [
+            jid
+            for jid, jdata in _BULK_JOBS.items()
+            if jid != job_id
+            and jdata.get("status") in ("COMPLETED", "FAILED")
+            and (now_m - float(jdata.get("created_at", now_m))) > 1800.0
+        ]
+        for jid in stale:
+            _BULK_JOBS.pop(jid, None)
+        return dict(job)
 
 
 class BulkItemUpdateRequest(BaseModel):
@@ -103,10 +127,16 @@ def _serialize_batch(batch: BulkUploadBatch, *, replaced_count: int = 0, skipped
     }
 
 
-def _pick_unique_username(db: Session, base: str) -> str:
+def _pick_unique_username(db: Session, base: str, known_usernames: Optional[set[str]] = None) -> str:
     clean = re.sub(r"[^A-Za-z0-9_.\-]", "", (base or "").strip()) or "resident"
     cand = clean
     idx = 1
+    if known_usernames is not None:
+        while cand in known_usernames:
+            idx += 1
+            cand = f"{clean}_{idx}"
+        known_usernames.add(cand)
+        return cand
     while (
         db.query(ResidentProfile.id).filter(ResidentProfile.app_username == cand).first() is not None
         or db.query(User.id).filter(User.username == cand).first() is not None
@@ -126,6 +156,9 @@ def _create_or_update_member_and_vehicle(
     email: Optional[str],
     vehicle_type: str,
     replace_existing: bool = False,
+    prehashed_default_pw: Optional[str] = None,
+    known_usernames: Optional[set[str]] = None,
+    resident_cache: Optional[dict[tuple[str, str], ResidentProfile]] = None,
 ) -> bool:
     """Create or safely update Vehicle + ResidentProfile without UNIQUE constraint crashes."""
     clean_flat = (flat_number or "").strip()
@@ -135,7 +168,12 @@ def _create_or_update_member_and_vehicle(
     clean_type = (vehicle_type or "").strip() or "Car"
 
     res: Optional[ResidentProfile] = None
-    if clean_mobile:
+    if resident_cache is not None:
+        if clean_mobile:
+            res = resident_cache.get(("m", clean_flat, clean_mobile))
+        if res is None:
+            res = resident_cache.get(("n", clean_flat, clean_name))
+    if res is None and clean_mobile:
         res = (
             db.query(ResidentProfile)
             .filter(
@@ -156,7 +194,7 @@ def _create_or_update_member_and_vehicle(
 
     if res is None:
         uniq_username = _pick_unique_username(
-            db, clean_mobile or norm_plate or f"flat_{clean_flat}"
+            db, clean_mobile or norm_plate or f"flat_{clean_flat}", known_usernames=known_usernames
         )
         res = ResidentProfile(
             name=clean_name,
@@ -171,7 +209,7 @@ def _create_or_update_member_and_vehicle(
         db.add(
             User(
                 username=uniq_username,
-                hashed_password=hash_password("1234"),
+                hashed_password=prehashed_default_pw or hash_password("1234"),
                 role="resident",
                 resident_id=res.id,
                 is_active=True,
@@ -184,6 +222,11 @@ def _create_or_update_member_and_vehicle(
             res.mobile_number = clean_mobile
         if clean_email:
             res.email = clean_email
+
+    if resident_cache is not None and res is not None:
+        if res.mobile_number:
+            resident_cache[("m", clean_flat, res.mobile_number)] = res
+        resident_cache[("n", clean_flat, res.name)] = res
 
     existing_veh = db.query(Vehicle).filter(Vehicle.plate_number == norm_plate).first()
     if existing_veh is not None:
@@ -225,6 +268,7 @@ def _validate_row(
     flat_number: str,
     mobile_number: str,
     email: str,
+    existing_plates: Optional[set[str]] = None,
 ) -> tuple[str, str, str]:
     """Validate row requiring ONLY Plate Number & Flat Number (all other fields optional)."""
     missing = []
@@ -267,7 +311,10 @@ def _validate_row(
             f"Plate '{norm_plate}' appears more than once in this uploaded sheet",
         )
 
-    exists_db = db.query(Vehicle.id).filter(Vehicle.plate_number == norm_plate).first()
+    if existing_plates is not None:
+        exists_db = norm_plate in existing_plates
+    else:
+        exists_db = db.query(Vehicle.id).filter(Vehicle.plate_number == norm_plate).first() is not None
     if exists_db:
         return (
             "DUPLICATE",
@@ -285,6 +332,7 @@ def _process_parsed_rows(
     username: str,
     parsed_rows: list[dict[str, Any]],
     duplicate_action: str = "ask",
+    progress_cb: Optional[Callable[[int, int, str, int], None]] = None,
 ) -> dict:
     """Validate and partially import every valid row, preserving bad rows in BulkUploadBatch."""
     batch = BulkUploadBatch(
@@ -294,6 +342,16 @@ def _process_parsed_rows(
     db.add(batch)
     db.flush()
 
+    # Pre-compute default bcrypt hash once & preload lookups to prevent >60s timeouts on large sheets
+    prehashed_pw = hash_password("1234")
+    existing_plates: set[str] = {
+        str(p[0]) for p in db.query(Vehicle.plate_number).all() if p and p[0]
+    }
+    known_usernames: set[str] = {
+        str(r[0]) for r in db.query(ResidentProfile.app_username).all() if r and r[0]
+    } | {str(u[0]) for u in db.query(User.username).all() if u and u[0]}
+    resident_cache: dict[tuple[str, str], ResidentProfile] = {}
+
     seen_plates: set[str] = set()
     imported_count = 0
     replaced_count = 0
@@ -302,8 +360,9 @@ def _process_parsed_rows(
     syntax_count = 0
     missing_count = 0
     total_rows = 0
+    non_empty_total = max(1, sum(1 for e in parsed_rows if any([e.get("raw_plate"), e.get("member_name"), e.get("flat_number"), e.get("mobile_number"), e.get("email")])))
 
-    for entry in parsed_rows:
+    for idx_pos, entry in enumerate(parsed_rows):
         row_idx = int(entry["row_number"])
         raw_plate = str(entry.get("raw_plate") or "").strip()
         member_name = str(entry.get("member_name") or "").strip()
@@ -316,8 +375,22 @@ def _process_parsed_rows(
             continue
 
         total_rows += 1
+        if progress_cb and (total_rows == 1 or total_rows % 10 == 0 or idx_pos == len(parsed_rows) - 1):
+            progress_cb(
+                total_rows,
+                non_empty_total,
+                f"Processing row {total_rows} of {non_empty_total} ({raw_plate or flat_number or 'entry'})",
+                imported_count,
+            )
         v_status, norm_plate, reason = _validate_row(
-            db, seen_plates, raw_plate, member_name, flat_number, mobile_number, email
+            db,
+            seen_plates,
+            raw_plate,
+            member_name,
+            flat_number,
+            mobile_number,
+            email,
+            existing_plates=existing_plates,
         )
         in_sheet_dup = norm_plate in seen_plates
         if norm_plate:
@@ -336,7 +409,11 @@ def _process_parsed_rows(
                             email=email,
                             vehicle_type=vehicle_type,
                             replace_existing=True,
+                            prehashed_default_pw=prehashed_pw,
+                            known_usernames=known_usernames,
+                            resident_cache=resident_cache,
                         )
+                    existing_plates.add(norm_plate)
                     replaced_count += 1
                     imported_count += 1
                     db.add(
@@ -394,7 +471,11 @@ def _process_parsed_rows(
                         email=email,
                         vehicle_type=vehicle_type,
                         replace_existing=False,
+                        prehashed_default_pw=prehashed_pw,
+                        known_usernames=known_usernames,
+                        resident_cache=resident_cache,
                     )
+                existing_plates.add(norm_plate)
                 imported_count += 1
                 db.add(
                     BulkUploadItem(
@@ -519,19 +600,12 @@ def download_bulk_excel_template(_user=Depends(get_current_user_media)) -> Strea
     )
 
 
-@router.post("/upload")
-async def upload_bulk_excel(
-    file: UploadFile = File(...),
-    duplicate_action: Literal["ask", "replace", "skip"] = Query(default="ask"),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> dict:
-    """Upload Excel (.xlsx/.xlsm) or CSV bulk sheet, partially import valid rows, and return itemized issues."""
-    raw_bytes = await file.read()
+def _parse_excel_or_csv_bytes(raw_bytes: bytes, filename: str) -> tuple[str, list[dict[str, Any]]]:
+    """Parse uploaded .xlsx/.xlsm/.csv bytes into normalized row dicts."""
     if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        raise ValueError("Uploaded file is empty.")
 
-    fname = (file.filename or "bulk_upload.xlsx").strip()
+    fname = (filename or "bulk_upload.xlsx").strip()
     lower_name = fname.lower()
     rows_iter: list[tuple[Any, ...]] = []
 
@@ -541,7 +615,7 @@ async def upload_bulk_excel(
             reader = csv.reader(io.StringIO(text_data))
             rows_iter = [tuple(r) for r in reader]
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Could not read CSV file: {exc}") from exc
+            raise ValueError(f"Could not read CSV file: {exc}") from exc
     else:
         try:
             wb = load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=True)
@@ -551,19 +625,13 @@ async def upload_bulk_excel(
             rows_iter = [tuple(r) for r in ws.iter_rows(values_only=True)]
             wb.close()
         except Exception as exc:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Could not open '{fname}' as an Excel (.xlsx) or CSV file. "
-                    f"Please save as .xlsx or .csv and retry. ({exc})"
-                ),
+            raise ValueError(
+                f"Could not open '{fname}' as an Excel (.xlsx) or CSV file. "
+                f"Please save as .xlsx or .csv and retry. ({exc})"
             ) from exc
 
     if len(rows_iter) < 2:
-        raise HTTPException(
-            status_code=400,
-            detail="Sheet contains no data rows below the header. Please add at least 1 vehicle row.",
-        )
+        raise ValueError("Sheet contains no data rows below the header. Please add at least 1 vehicle row.")
 
     raw_headers = [str(h or "").strip().lower() for h in rows_iter[0]]
 
@@ -609,6 +677,224 @@ async def upload_bulk_excel(
                 "vehicle_type": cell_str(row_vals, col_type) or "Car",
             }
         )
+    return fname, parsed_rows
+
+
+def _parse_text_csv_payload(payload: BulkTextUploadRequest) -> list[dict[str, Any]]:
+    """Parse pasted text/CSV rows into normalized bulk row dicts."""
+    lines = payload.text.replace("\r\n", "\n").split("\n")
+    parsed_rows: list[dict[str, Any]] = []
+    for line_no, raw_line in enumerate(lines, start=1):
+        cleaned_line = raw_line.strip().rstrip(",").strip()
+        if not cleaned_line:
+            continue
+        low = cleaned_line.lower()
+        if line_no == 1 and ("plate" in low or "flat" in low) and not any(c.isdigit() for c in low):
+            continue
+        if "," in cleaned_line:
+            parts = [p.strip() for p in cleaned_line.split(",")]
+        elif "\t" in cleaned_line:
+            parts = [p.strip() for p in cleaned_line.split("\t")]
+        else:
+            parts = [p.strip() for p in cleaned_line.split()]
+        p0 = parts[0] if len(parts) >= 1 else ""
+        p1 = parts[1] if len(parts) >= 2 else ""
+        p2 = parts[2] if len(parts) >= 3 else ""
+        p3 = parts[3] if len(parts) >= 4 else ""
+        p4 = parts[4] if len(parts) >= 5 else ""
+        if payload.column_order == "flat_plate":
+            raw_flat, raw_plate = p0, p1
+        elif payload.column_order == "plate_flat":
+            raw_plate, raw_flat = p0, p1
+        else:
+            p0_clean = normalize_plate_text(p0)
+            p1_clean = normalize_plate_text(p1)
+            if p1 and LOOKS_LIKE_PLATE_RE.match(p1.upper()) and len(p1_clean) >= 6 and len(p0_clean) <= 5:
+                raw_flat, raw_plate = p0, p1
+            else:
+                raw_plate, raw_flat = p0, p1
+        parsed_rows.append(
+            {
+                "row_number": line_no,
+                "raw_plate": raw_plate,
+                "flat_number": raw_flat,
+                "member_name": p2,
+                "mobile_number": p3,
+                "email": p4,
+                "vehicle_type": "Car",
+            }
+        )
+    if not parsed_rows:
+        raise ValueError("No entries found. Paste at least one line such as: GJ01AB1234, A-101")
+    return parsed_rows
+
+
+def _run_bulk_job(
+    job_id: str,
+    *,
+    filename: str,
+    username: str,
+    parsed_rows: list[dict[str, Any]],
+    duplicate_action: str,
+) -> None:
+    try:
+        total_est = max(1, len(parsed_rows))
+        _set_bulk_job(
+            job_id,
+            status="IMPORTING",
+            percent=20,
+            processed=0,
+            total=total_est,
+            phase=f"Validating & saving {total_est} rows...",
+        )
+
+        def on_progress(done: int, total: int, phase_txt: str, imported_so_far: int) -> None:
+            pct = min(96, 20 + int((done / max(1, total)) * 76))
+            _set_bulk_job(
+                job_id,
+                percent=pct,
+                processed=done,
+                total=total,
+                imported_count=imported_so_far,
+                phase=phase_txt,
+            )
+
+        with SessionLocal() as db:
+            result = _process_parsed_rows(
+                db,
+                filename=filename,
+                username=username,
+                parsed_rows=parsed_rows,
+                duplicate_action=duplicate_action,
+                progress_cb=on_progress,
+            )
+        _set_bulk_job(
+            job_id,
+            status="COMPLETED",
+            percent=100,
+            processed=result.get("total_rows", len(parsed_rows)),
+            total=result.get("total_rows", len(parsed_rows)),
+            imported_count=result.get("imported_count", 0),
+            phase=f"Completed: {result.get('imported_count', 0)} imported",
+            result=result,
+        )
+    except Exception as exc:
+        trace_logger.log("BULK_IMPORT", f"Background bulk upload failed: {exc}", level="ERROR")
+        _set_bulk_job(
+            job_id,
+            status="FAILED",
+            percent=100,
+            phase=f"Upload failed: {exc}",
+            error=str(exc),
+        )
+
+
+@router.get("/jobs/{job_id}")
+def get_bulk_upload_job(
+    job_id: str,
+    _user: User = Depends(get_current_user),
+) -> dict:
+    """Poll real-time percentage progress for an asynchronous bulk import job."""
+    with _BULK_JOBS_LOCK:
+        job = _BULK_JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Upload progress job not found or expired.")
+        return dict(job)
+
+
+@router.post("/upload-start")
+async def start_bulk_excel_upload(
+    file: UploadFile = File(...),
+    duplicate_action: Literal["ask", "replace", "skip"] = Query(default="ask"),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Start bulk Excel/CSV import immediately in the background with live progress polling (zero 60s timeout)."""
+    raw_bytes = await file.read()
+    try:
+        fname, parsed_rows = _parse_excel_or_csv_bytes(raw_bytes, file.filename or "bulk_upload.xlsx")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    job_id = uuid.uuid4().hex
+    job = _set_bulk_job(
+        job_id,
+        status="PARSING",
+        percent=15,
+        processed=0,
+        total=len(parsed_rows),
+        imported_count=0,
+        filename=fname,
+        phase=f"Parsed {len(parsed_rows)} rows from {fname}. Starting database import...",
+        result=None,
+        error=None,
+    )
+    threading.Thread(
+        target=_run_bulk_job,
+        args=(job_id,),
+        kwargs={
+            "filename": fname,
+            "username": current_user.username,
+            "parsed_rows": parsed_rows,
+            "duplicate_action": duplicate_action,
+        },
+        name=f"bulk-import-{job_id[:6]}",
+        daemon=True,
+    ).start()
+    return job
+
+
+@router.post("/text-upload-start")
+def start_bulk_text_upload(
+    payload: BulkTextUploadRequest,
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Start pasted text/CSV bulk import with live progress tracking."""
+    try:
+        parsed_rows = _parse_text_csv_payload(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    job_id = uuid.uuid4().hex
+    job = _set_bulk_job(
+        job_id,
+        status="PARSING",
+        percent=15,
+        processed=0,
+        total=len(parsed_rows),
+        imported_count=0,
+        filename="pasted_csv_text.csv",
+        phase=f"Parsed {len(parsed_rows)} pasted lines. Starting database import...",
+        result=None,
+        error=None,
+    )
+    threading.Thread(
+        target=_run_bulk_job,
+        args=(job_id,),
+        kwargs={
+            "filename": "pasted_csv_text.csv",
+            "username": current_user.username,
+            "parsed_rows": parsed_rows,
+            "duplicate_action": payload.duplicate_action,
+        },
+        name=f"bulk-text-{job_id[:6]}",
+        daemon=True,
+    ).start()
+    return job
+
+
+@router.post("/upload")
+async def upload_bulk_excel(
+    file: UploadFile = File(...),
+    duplicate_action: Literal["ask", "replace", "skip"] = Query(default="ask"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Upload Excel (.xlsx/.xlsm) or CSV bulk sheet, partially import valid rows, and return itemized issues."""
+    raw_bytes = await file.read()
+    try:
+        fname, parsed_rows = _parse_excel_or_csv_bytes(raw_bytes, file.filename or "bulk_upload.xlsx")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return _process_parsed_rows(
         db,
@@ -626,61 +912,10 @@ def upload_bulk_text_csv(
     db: Session = Depends(get_db),
 ) -> dict:
     """Quick copy-paste CSV/text upload (e.g., 'gj013ab1234 a-101,' or 'plate, flat, name, mobile')."""
-    lines = payload.text.replace("\r\n", "\n").split("\n")
-    parsed_rows: list[dict[str, Any]] = []
-
-    for line_no, raw_line in enumerate(lines, start=1):
-        cleaned_line = raw_line.strip().rstrip(",").strip()
-        if not cleaned_line:
-            continue
-        # Skip optional header line
-        low = cleaned_line.lower()
-        if line_no == 1 and ("plate" in low or "flat" in low) and not any(c.isdigit() for c in low):
-            continue
-
-        if "," in cleaned_line:
-            parts = [p.strip() for p in cleaned_line.split(",")]
-        elif "\t" in cleaned_line:
-            parts = [p.strip() for p in cleaned_line.split("\t")]
-        else:
-            parts = [p.strip() for p in cleaned_line.split()]
-
-        p0 = parts[0] if len(parts) >= 1 else ""
-        p1 = parts[1] if len(parts) >= 2 else ""
-        p2 = parts[2] if len(parts) >= 3 else ""
-        p3 = parts[3] if len(parts) >= 4 else ""
-        p4 = parts[4] if len(parts) >= 5 else ""
-
-        if payload.column_order == "flat_plate":
-            raw_flat, raw_plate = p0, p1
-        elif payload.column_order == "plate_flat":
-            raw_plate, raw_flat = p0, p1
-        else:
-            # Auto-detect whether col1 or col2 is the license plate
-            p0_clean = normalize_plate_text(p0)
-            p1_clean = normalize_plate_text(p1)
-            if p1 and LOOKS_LIKE_PLATE_RE.match(p1.upper()) and len(p1_clean) >= 6 and len(p0_clean) <= 5:
-                raw_flat, raw_plate = p0, p1
-            else:
-                raw_plate, raw_flat = p0, p1
-
-        parsed_rows.append(
-            {
-                "row_number": line_no,
-                "raw_plate": raw_plate,
-                "flat_number": raw_flat,
-                "member_name": p2,
-                "mobile_number": p3,
-                "email": p4,
-                "vehicle_type": "Car",
-            }
-        )
-
-    if not parsed_rows:
-        raise HTTPException(
-            status_code=400,
-            detail="No entries found. Paste at least one line such as: GJ01AB1234, A-101",
-        )
+    try:
+        parsed_rows = _parse_text_csv_payload(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return _process_parsed_rows(
         db,

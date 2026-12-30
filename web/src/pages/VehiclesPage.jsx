@@ -21,6 +21,8 @@ import {
 import api, { downloadAuthenticatedFile } from '../api/client';
 import PaginationBar from '../components/PaginationBar';
 import PlateHistoryModal from '../components/PlateHistoryModal';
+import ProgressModal from '../components/ProgressModal';
+import { appToast } from '../components/ToastProvider';
 
 function formatApiError(err, fallback = 'Something went wrong. Please check your entries and try again.') {
   const detail = err?.response?.data?.detail;
@@ -95,6 +97,15 @@ export default function VehiclesPage() {
   // Bulk Excel upload & CSV/Text paste state
   const [bulkBatch, setBulkBatch] = useState(null);
   const [uploadingBulk, setUploadingBulk] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState({
+    open: false,
+    title: 'Importing Vehicles & Residents',
+    subtitle: '',
+    percent: 0,
+    statusText: '',
+    status: 'running',
+    errorDetail: '',
+  });
   const [editingItemId, setEditingItemId] = useState(null);
   const [itemEditDraft, setItemEditDraft] = useState({});
   const [bulkMsg, setBulkMsg] = useState('');
@@ -235,6 +246,27 @@ export default function VehiclesPage() {
     }
   };
 
+  const pollBulkJob = async (jobId, fileLabel) => {
+    for (let tick = 0; tick < 600; tick += 1) {
+      await new Promise((r) => setTimeout(r, 300));
+      const res = await api.get(`/api/vehicles/bulk/jobs/${jobId}`, { silentToast: true, timeout: 15000 });
+      const job = res.data || {};
+      const pct = Number(job.percent ?? 20);
+      setUploadProgress((prev) => ({
+        ...prev,
+        percent: pct,
+        statusText: job.phase || `Processing ${job.processed || 0}/${job.total || '?'} rows...`,
+      }));
+      if (job.status === 'COMPLETED' && job.result) {
+        return job.result;
+      }
+      if (job.status === 'FAILED') {
+        throw new Error(job.error || job.phase || `Bulk import failed for ${fileLabel}`);
+      }
+    }
+    throw new Error('Upload took too long to report completion. Refresh Vehicles to check batch status.');
+  };
+
   const handleBulkUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -242,22 +274,64 @@ export default function VehiclesPage() {
     setBulkMsg('');
     setError('');
     setDupChoice('');
+    setUploadProgress({
+      open: true,
+      title: 'Importing Excel / CSV Sheet',
+      subtitle: file.name,
+      percent: 5,
+      statusText: 'Uploading file to EdgeGate server...',
+      status: 'running',
+      errorDetail: '',
+    });
     try {
       const fd = new FormData();
       fd.append('file', file);
-      const res = await api.post('/api/vehicles/bulk/upload', fd, {
-        timeout: 60000,
+      const startRes = await api.post('/api/vehicles/bulk/upload-start', fd, {
+        timeout: 120000,
+        silentToast: true,
+        onUploadProgress: (evt) => {
+          if (evt.total) {
+            const upPct = Math.min(18, Math.max(5, Math.round((evt.loaded / evt.total) * 18)));
+            setUploadProgress((prev) => ({
+              ...prev,
+              percent: upPct,
+              statusText: `Uploading ${file.name} (${upPct}%)...`,
+            }));
+          }
+        },
       });
-      setBulkBatch(res.data);
+      const jobId = startRes.data?.job_id;
+      const result = jobId ? await pollBulkJob(jobId, file.name) : startRes.data;
+      setUploadProgress((prev) => ({
+        ...prev,
+        percent: 100,
+        status: 'success',
+        statusText: `Done: ${result.imported_count} imported of ${result.total_rows} rows.`,
+      }));
+      setBulkBatch(result);
       setBulkPage(1);
       setFailedExpanded(true);
-      setBulkMsg(
-        res.data.message ||
-          `Added ${res.data.imported_count} of ${res.data.total_rows} entries (${res.data.unresolved_count} flagged for review).`
-      );
+      const okMsg =
+        result.message ||
+        `Added ${result.imported_count} of ${result.total_rows} entries (${result.unresolved_count} flagged for review).`;
+      setBulkMsg(okMsg);
+      appToast.success('Bulk import complete', okMsg);
       await Promise.all([loadVehicles(), loadResidents()]);
+      setTimeout(() => setUploadProgress((prev) => ({ ...prev, open: false })), 600);
     } catch (err) {
-      setError(formatApiError(err, 'Bulk Excel/CSV upload failed. Please check the file format and try again.'));
+      const errMsg = formatApiError(
+        err,
+        'Bulk Excel/CSV upload failed. Please check the file format and try again.'
+      );
+      setError(errMsg);
+      setUploadProgress((prev) => ({
+        ...prev,
+        percent: 100,
+        status: 'error',
+        statusText: 'Import stopped with errors',
+        errorDetail: errMsg,
+      }));
+      appToast.error('Bulk upload failed', errMsg, 9000);
     } finally {
       setUploadingBulk(false);
       e.target.value = '';
@@ -273,22 +347,57 @@ export default function VehiclesPage() {
     setBulkMsg('');
     setError('');
     setDupChoice('');
+    setUploadProgress({
+      open: true,
+      title: 'Importing Pasted Entries',
+      subtitle: 'Quick CSV / Text Batch',
+      percent: 10,
+      statusText: 'Sending lines to EdgeGate server...',
+      status: 'running',
+      errorDetail: '',
+    });
     try {
-      const res = await api.post('/api/vehicles/bulk/text-upload', {
-        text: csvText,
-        column_order: csvOrder,
-        duplicate_action: 'ask',
-      });
-      setBulkBatch(res.data);
+      const startRes = await api.post(
+        '/api/vehicles/bulk/text-upload-start',
+        {
+          text: csvText,
+          column_order: csvOrder,
+          duplicate_action: 'ask',
+        },
+        { silentToast: true, timeout: 60000 }
+      );
+      const jobId = startRes.data?.job_id;
+      const result = jobId ? await pollBulkJob(jobId, 'pasted CSV') : startRes.data;
+      setUploadProgress((prev) => ({
+        ...prev,
+        percent: 100,
+        status: 'success',
+        statusText: `Done: ${result.imported_count} imported of ${result.total_rows} entries.`,
+      }));
+      setBulkBatch(result);
       setBulkPage(1);
       setFailedExpanded(true);
-      setBulkMsg(
-        res.data.message ||
-          `Added ${res.data.imported_count} of ${res.data.total_rows} entries (${res.data.unresolved_count} need correction).`
-      );
+      const okMsg =
+        result.message ||
+        `Added ${result.imported_count} of ${result.total_rows} entries (${result.unresolved_count} need correction).`;
+      setBulkMsg(okMsg);
+      appToast.success('CSV import complete', okMsg);
       await Promise.all([loadVehicles(), loadResidents()]);
+      setTimeout(() => setUploadProgress((prev) => ({ ...prev, open: false })), 600);
     } catch (err) {
-      setError(formatApiError(err, 'Quick CSV/text upload failed. Check your lines and try again.'));
+      const errMsg = formatApiError(
+        err,
+        'Quick CSV/text upload failed. Check your lines and try again.'
+      );
+      setError(errMsg);
+      setUploadProgress((prev) => ({
+        ...prev,
+        percent: 100,
+        status: 'error',
+        statusText: 'CSV import failed',
+        errorDetail: errMsg,
+      }));
+      appToast.error('CSV upload failed', errMsg, 9000);
     } finally {
       setUploadingBulk(false);
     }
@@ -1424,6 +1533,16 @@ export default function VehiclesPage() {
       )}
 
       <PlateHistoryModal plateText={plateHistory} onClose={() => setPlateHistory(null)} />
+      <ProgressModal
+        open={uploadProgress.open}
+        title={uploadProgress.title}
+        subtitle={uploadProgress.subtitle}
+        percent={uploadProgress.percent}
+        statusText={uploadProgress.statusText}
+        status={uploadProgress.status}
+        errorDetail={uploadProgress.errorDetail}
+        onClose={() => setUploadProgress((prev) => ({ ...prev, open: false }))}
+      />
     </div>
   );
 }

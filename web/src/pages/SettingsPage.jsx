@@ -19,6 +19,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import api, { buildMediaUrl, clearBrowserCachesAndCookies, downloadAuthenticatedFile, formatDateTime } from '../api/client';
+import { appToast } from '../components/ToastProvider';
 import { BUILD_DATE, WEB_VERSION } from '../version';
 
 export default function SettingsPage({ wsConnected, serviceStatus, onToggleService }) {
@@ -57,12 +58,15 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
   const [queueStats, setQueueStats] = useState({ pending: 0, sent: 0, failed: 0 });
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [recoveryData, setRecoveryData] = useState({ users: [], active_otp_requests: [] });
+  const [resetUserId, setResetUserId] = useState('');
+  const [resetUserPass, setResetUserPass] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [restartingNow, setRestartingNow] = useState(false);
 
   const loadAll = async () => {
-    const [hRes, sRes, qRes, nRes, tRes, lRes, pRes, retRes, licRes] = await Promise.all([
+    const [hRes, sRes, qRes, nRes, tRes, lRes, pRes, retRes, licRes, usrRes] = await Promise.all([
       api.get('/health'),
       api.get('/api/settings'),
       api.get('/api/alerts/queue?limit=10'),
@@ -72,6 +76,7 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
       api.get('/api/system/ports').catch(() => ({ data: { serial_ports: [] } })),
       api.get('/api/system/retention').catch(() => ({ data: null })),
       api.get('/api/system/license').catch(() => ({ data: null })),
+      api.get('/api/auth/users').catch(() => ({ data: { users: [], active_otp_requests: [] } })),
     ]);
     setHealth(hRes.data);
     setSettings(sRes.data);
@@ -85,6 +90,13 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
     setAvailablePorts(pRes.data?.serial_ports || []);
     if (retRes.data) setRetention(retRes.data);
     if (licRes.data) setLicenseInfo(licRes.data);
+    if (usrRes.data) {
+      setRecoveryData(usrRes.data);
+      if (!resetUserId && usrRes.data.users?.length) {
+        const firstNonAdmin = usrRes.data.users.find((u) => u.role !== 'admin') || usrRes.data.users[0];
+        if (firstNonAdmin) setResetUserId(String(firstNonAdmin.id));
+      }
+    }
   };
 
   useEffect(() => {
@@ -96,32 +108,7 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
       }
     };
     window.addEventListener('edgegate:sync', onSync);
-    const handleRestartNow = async () => {
-    setRestartingNow(true);
-    setStatusMsg('');
-    setErrorMsg('');
-    try {
-      await api.post('/api/system/restart');
-      setStatusMsg('Fresh restart triggered — clearing browser caches & cookies and reloading...');
-      await clearBrowserCachesAndCookies();
-      const deadline = Date.now() + 20000;
-      while (Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 900));
-        try {
-          const h = await api.get('/health', { timeout: 2000 });
-          if (h?.data?.status === 'ok') break;
-        } catch {
-          // waiting for fresh server process
-        }
-      }
-      window.location.reload();
-    } catch (err) {
-      setErrorMsg(err.response?.data?.detail || 'Failed to restart service.');
-      setRestartingNow(false);
-    }
-  };
-
-  return () => window.removeEventListener('edgegate:sync', onSync);
+    return () => window.removeEventListener('edgegate:sync', onSync);
   }, []);
 
   const refreshTraceLogs = async () => {
@@ -136,8 +123,10 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
   const copyTraceLogs = async () => {
     try {
       await navigator.clipboard.writeText((traceLogs.lines || []).join('\n'));
+      appToast.success('Trace logs copied to clipboard');
       setStatusMsg('Point-to-point trace logs copied to clipboard.');
     } catch {
+      appToast.error('Clipboard unavailable', 'Use Download .log instead.');
       setErrorMsg('Clipboard unavailable; use Download .log instead.');
     }
   };
@@ -171,12 +160,23 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
     setTunnelBusy('install');
     setStatusMsg('');
     setErrorMsg('');
+    const tid = appToast.progress(
+      null,
+      'Installing Cloudflare Tunnel...',
+      'Downloading official cloudflared binary in the background...',
+      25
+    );
     try {
-      const res = await api.post('/api/tunnel/install');
+      const res = await api.post('/api/tunnel/install', {}, { silentToast: true, timeout: 120000 });
       setTunnel(res.data);
-      setStatusMsg('Official cloudflared installed! You can now start an Instant Internet URL or Permanent Domain Tunnel.');
+      const okText = 'Official cloudflared installed! You can now start an Instant Internet URL or Permanent Domain Tunnel.';
+      setStatusMsg(okText);
+      appToast.update(tid, { type: 'success', title: 'Cloudflared Installed', message: okText, progress: 100 });
     } catch (err) {
-      setErrorMsg(err.response?.data?.detail || 'Failed to install cloudflared.');
+      const detail = err.response?.data?.detail || err.message || 'Failed to install cloudflared.';
+      setErrorMsg(detail);
+      appToast.update(tid, { type: 'error', title: 'Cloudflared Install Failed', message: detail, duration: 9000 });
+      api.get('/api/tunnel/status', { silentToast: true }).then((r) => setTunnel(r.data)).catch(() => {});
     } finally {
       setTunnelBusy('');
     }
@@ -186,17 +186,30 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
     setTunnelBusy('quick');
     setStatusMsg('');
     setErrorMsg('');
+    const tid = appToast.progress(
+      null,
+      'Starting Cloudflare Quick Tunnel...',
+      'Registering trycloudflare.com HTTPS endpoint (HTTP/2)...',
+      35
+    );
     try {
-      const res = await api.post('/api/tunnel/quick-start');
+      const res = await api.post('/api/tunnel/quick-start', {}, { silentToast: true, timeout: 45000 });
       setTunnel(res.data);
       if (res.data?.active_url) setTunnelHost(res.data.active_url);
-      setStatusMsg(
-        res.data?.active_url
-          ? `Instant Internet URL live: ${res.data.active_url} (Copy & paste into Guard/Member apps!)`
-          : 'Quick tunnel started — click Refresh if URL is still registering.'
-      );
+      if (res.data?.active_url) {
+        const msg = `Instant Internet URL live: ${res.data.active_url} (Copy & paste into Guard/Member apps!)`;
+        setStatusMsg(msg);
+        appToast.update(tid, { type: 'success', title: 'Internet Tunnel Connected', message: msg, progress: 100 });
+      } else {
+        const warnMsg = res.data?.last_error || 'Quick tunnel failed to return an active URL. Check recent logs below.';
+        setErrorMsg(warnMsg);
+        appToast.update(tid, { type: 'error', title: 'Cloudflare Tunnel Failed', message: warnMsg, duration: 9000 });
+      }
     } catch (err) {
-      setErrorMsg(err.response?.data?.detail || 'Quick tunnel failed to start.');
+      const detail = err.response?.data?.detail || err.message || 'Quick tunnel failed to start.';
+      setErrorMsg(detail);
+      appToast.update(tid, { type: 'error', title: 'Cloudflare Tunnel Failed', message: detail, duration: 9500 });
+      api.get('/api/tunnel/status', { silentToast: true }).then((r) => setTunnel(r.data)).catch(() => {});
     } finally {
       setTunnelBusy('');
     }
@@ -240,6 +253,24 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
       setStatusMsg('Admin password updated successfully.');
     } catch (err) {
       setErrorMsg(err.response?.data?.detail || 'Password update failed.');
+    }
+  };
+
+  const handleAdminResetUserPassword = async (e) => {
+    e.preventDefault();
+    if (!resetUserId || resetUserPass.length < 6) return;
+    setStatusMsg('');
+    setErrorMsg('');
+    try {
+      const res = await api.post('/api/auth/admin-reset-password', {
+        user_id: Number(resetUserId),
+        new_password: resetUserPass,
+      });
+      setResetUserPass('');
+      setStatusMsg(res.data?.message || 'User password reset cleanly.');
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(err.response?.data?.detail || 'Failed to reset user password.');
     }
   };
 
@@ -815,8 +846,13 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
                 />
               </div>
               {tunnel?.last_error && (
-                <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
-                  {tunnel.last_error}
+                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200 space-y-1">
+                  <div className="font-semibold">Tunnel Error: {tunnel.last_error}</div>
+                  {Array.isArray(tunnel.recent_logs) && tunnel.recent_logs.length > 0 && (
+                    <pre className="mt-1 max-h-24 overflow-auto rounded bg-black/40 p-1.5 text-[10px] font-mono text-rose-100/90 whitespace-pre-wrap">
+                      {tunnel.recent_logs.slice(-5).join('\n')}
+                    </pre>
+                  )}
                 </div>
               )}
               <div className="flex flex-wrap gap-2">
@@ -842,6 +878,7 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
             </div>
           </div>
 
+          <div className="space-y-6">
           <form
             onSubmit={updatePassword}
             className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-4 h-fit"
@@ -878,6 +915,95 @@ export default function SettingsPage({ wsConnected, serviceStatus, onToggleServi
               Update Password
             </button>
           </form>
+
+          {/* Password Recovery & Admin-Authorized User Reset */}
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/90 p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-sky-400" />
+                Password Recovery &amp; User Reset Authorization
+              </h3>
+              <button
+                type="button"
+                onClick={loadAll}
+                className="rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-[11px] text-slate-200"
+              >
+                Refresh
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-400">
+              View 6-digit OTPs requested by Guards/Members or reset any user&apos;s password directly. (If an Admin forgets their password, read <code className="text-sky-300">password_reset_otp.txt</code> inside Gate PC data folder or Webhook.)
+            </p>
+
+            {recoveryData.active_otp_requests?.filter((r) => r.otp).length > 0 && (
+              <div className="rounded-xl border border-sky-500/40 bg-sky-500/10 p-3 space-y-1.5">
+                <div className="text-[11px] font-bold text-sky-300 uppercase">
+                  Pending Guard / Member OTP Requests (Valid 10 min)
+                </div>
+                {recoveryData.active_otp_requests
+                  .filter((r) => r.otp)
+                  .map((r) => (
+                    <div key={r.id} className="flex items-center justify-between text-xs bg-slate-950/70 rounded-lg px-2.5 py-1.5">
+                      <div>
+                        <span className="font-semibold text-white">{r.username}</span>{' '}
+                        <span className="text-slate-400">({r.role})</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-bold text-emerald-300 tracking-widest">{r.otp}</span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(r.otp);
+                              appToast.success('Copied OTP', `${r.username}: ${r.otp}`);
+                            } catch {
+                              appToast.info('OTP Ready', `${r.username}: ${r.otp}`);
+                            }
+                          }}
+                          className="rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-200"
+                        >
+                          Copy
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            )}
+
+            {recoveryData.users?.length > 0 && (
+              <form onSubmit={handleAdminResetUserPassword} className="space-y-2.5 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <select
+                    value={resetUserId}
+                    onChange={(e) => setResetUserId(e.target.value)}
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  >
+                    {recoveryData.users.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.username} ({u.role}{u.flat_number ? ` · Flat ${u.flat_number}` : ''})
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={resetUserPass}
+                    onChange={(e) => setResetUserPass(e.target.value)}
+                    placeholder="New Password (min 6 chars)"
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="rounded-lg bg-sky-500 hover:bg-sky-400 px-3.5 py-1.5 text-xs font-semibold text-slate-950"
+                >
+                  Authorize &amp; Reset User Password
+                </button>
+              </form>
+            )}
+          </div>
+          </div>
         </div>
       </div>
 

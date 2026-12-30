@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowDownLeft,
   ArrowUpRight,
+  Bot,
   Camera,
   CheckCircle2,
   Clock,
@@ -11,14 +12,17 @@ import {
   Eye,
   FileSpreadsheet,
   FileText,
+  Loader2,
   PauseCircle,
   PlayCircle,
   RefreshCw,
   Search,
+  Send,
   ShieldAlert,
   ShieldCheck,
   ShieldX,
   Signal,
+  Sparkles,
   UserPlus,
 } from 'lucide-react';
 import api, { buildMediaUrl, downloadAuthenticatedFile, formatDatePart, formatDateTime, formatTimePart, parseUtcDate } from '../api/client';
@@ -29,6 +33,7 @@ import PlateHistoryModal, { getAccuracyBorderClass } from '../components/PlateHi
 import ScanImageLightbox from '../components/ScanImageLightbox';
 import SmoothCameraFeed from '../components/SmoothCameraFeed';
 import StatusBadge from '../components/StatusBadge';
+import { appToast } from '../components/ToastProvider';
 
 function connectivityBadge(conn) {
   const val = String(conn || 'GOOD').toUpperCase();
@@ -39,10 +44,14 @@ function connectivityBadge(conn) {
   return 'border-rose-500/60 bg-rose-500/20 text-rose-200';
 }
 
-export default function DashboardPage({ liveEvents, barrierStates, cameraStatuses, serviceStatus }) {
+export default function DashboardPage({ liveEvents, barrierStates, cameraStatuses, serviceStatus, onNavigateTab }) {
   const [cameras, setCameras] = useState([]);
   const [camHealthMap, setCamHealthMap] = useState({});
   const [scans, setScans] = useState([]);
+  const [aiInsights, setAiInsights] = useState(null);
+  const [aiQuestion, setAiQuestion] = useState('');
+  const [aiAnswer, setAiAnswer] = useState(null);
+  const [aiBusy, setAiBusy] = useState(false);
   const [scanFilter, setScanFilter] = useState('all'); // all | verified | unverified | pending
   const [vehicleFilter, setVehicleFilter] = useState('all'); // all | 2-Wheeler | 3-Wheeler | 4-Wheeler | Heavy Vehicle
   const [searchQuery, setSearchQuery] = useState('');
@@ -70,13 +79,15 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
   const fetchInitial = async () => {
     setLoading(true);
     try {
-      const [camRes, scanRes, statusRes] = await Promise.all([
+      const [camRes, scanRes, statusRes, aiRes] = await Promise.all([
         api.get('/api/cameras'),
         api.get('/api/scans?hours=24&limit=250'),
         api.get('/api/cameras/status/all').catch(() => ({ data: [] })),
+        api.get('/api/agent/insights?hours=24', { silentToast: true }).catch(() => ({ data: null })),
       ]);
       setCameras(camRes.data);
       setScans(scanRes.data);
+      setAiInsights(aiRes.data || null);
       const map = {};
       (statusRes.data || []).forEach((s) => {
         map[s.camera_id] = s;
@@ -187,15 +198,46 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
     }
   };
 
+  const handleAskAiDashboard = async (e) => {
+    e.preventDefault();
+    const q = aiQuestion.trim();
+    if (!q) return;
+    setAiBusy(true);
+    try {
+      const res = await api.post('/api/agent/ask', { question: q, hours: 24 }, { silentToast: true });
+      setAiAnswer(res.data);
+    } catch (err) {
+      appToast.error('EdgeGate AI failed', err?.response?.data?.detail || err?.message || 'Unable to query AI', 8500);
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
   const handleCheckAllCameras = async () => {
     setCheckingAll(true);
+    const tid = appToast.progress(null, 'Checking all cameras...', 'Probing camera streams & RTSP latency', 30);
     try {
-      const res = await api.post('/api/cameras/check-all');
+      const res = await api.post('/api/cameras/check-all', {}, { silentToast: true });
+      const list = res.data?.cameras || [];
       const map = {};
-      (res.data?.cameras || []).forEach((s) => {
+      list.forEach((s) => {
         map[s.camera_id] = s;
       });
       setCamHealthMap(map);
+      const online = list.filter((s) => s.status === 'ONLINE').length;
+      appToast.update(tid, {
+        type: online === list.length ? 'success' : 'warning',
+        title: 'Camera Check Complete',
+        message: `${online}/${list.length} cameras ONLINE`,
+        progress: 100,
+      });
+    } catch (err) {
+      appToast.update(tid, {
+        type: 'error',
+        title: 'Camera Check Failed',
+        message: err?.response?.data?.detail || err?.message || 'Failed to check cameras',
+        duration: 8500,
+      });
     } finally {
       setCheckingAll(false);
     }
@@ -391,9 +433,11 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
               !servicePaused &&
               cam.is_active &&
               (Boolean(camLive.issue_alert) ||
+                Boolean(camLive.last_scan_error) ||
                 ['OFFLINE', 'RECONNECTING', 'ERROR'].includes(resolvedCamStatus) ||
                 connectivity === 'POOR');
             const issueText =
+              camLive.last_scan_error ||
               camLive.last_error ||
               camLive.error ||
               (connectivity === 'POOR' ? 'Low frame rate / unstable network link' : '');
@@ -574,6 +618,118 @@ export default function DashboardPage({ liveEvents, barrierStates, cameraStatuse
           })}
         </div>
       )}
+
+      {/* EdgeGate Local AI Intelligence + Ask AI Bar */}
+      <div className="rounded-2xl border border-emerald-500/35 bg-gradient-to-br from-slate-900 via-slate-900 to-emerald-950/30 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Bot className="h-4 w-4 text-emerald-400" />
+            <span className="text-xs font-bold uppercase tracking-wider text-emerald-300">
+              EdgeGate AI Gate Intelligence (24h · Local Agent &amp; MCP)
+            </span>
+          </div>
+          {typeof onNavigateTab === 'function' && (
+            <button
+              type="button"
+              onClick={() => onNavigateTab('agent')}
+              className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 px-2.5 py-1 text-[11px] font-semibold text-emerald-200"
+            >
+              Open Full AI &amp; MCP Console
+            </button>
+          )}
+        </div>
+
+        <form onSubmit={handleAskAiDashboard} className="flex flex-wrap items-center gap-2">
+          <div className="relative flex-1 min-w-[220px]">
+            <Sparkles className="h-3.5 w-3.5 text-emerald-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={aiQuestion}
+              onChange={(e) => setAiQuestion(e.target.value)}
+              placeholder="Ask AI Agent (e.g. 'entry & exit counts', 'how many Maruti vs BMW cars?', 'why no scans?')"
+              className="w-full rounded-xl border border-slate-700 bg-slate-950/90 pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={aiBusy || !aiQuestion.trim()}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 px-3 py-1.5 text-xs font-bold text-slate-950"
+          >
+            {aiBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+            Ask AI
+          </button>
+        </form>
+
+        {aiAnswer && (
+          <div className="rounded-xl border border-emerald-500/30 bg-slate-950/80 px-3 py-2 text-xs text-slate-100 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong className="text-emerald-300">AI Answer:</strong> {aiAnswer.answer}
+            </span>
+            <button
+              type="button"
+              onClick={() => setAiAnswer(null)}
+              className="text-[10px] text-slate-400 hover:text-white underline"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {aiInsights && (
+          <div className="grid md:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                Same-Plate Entry / Exit Tracker (24h · {aiInsights.totals?.unique_plates ?? 0} plates · {aiInsights.totals?.estimated_inside ?? 0} est. inside)
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {(aiInsights.plate_movements || []).slice(0, 6).map((m) => (
+                  <button
+                    key={m.plate_number}
+                    type="button"
+                    onClick={() => setSelectedPlateHistory(m.plate_number)}
+                    className="rounded-lg border border-slate-700 bg-slate-950/80 hover:border-emerald-500/50 px-2.5 py-1 text-[11px] flex items-center gap-1.5"
+                  >
+                    <span className="font-mono font-bold text-white">{m.plate_number}</span>
+                    <span className="text-emerald-300 font-semibold">IN:{m.entry_count}</span>
+                    <span className="text-sky-300 font-semibold">OUT:{m.exit_count}</span>
+                    {m.vehicle_brand && m.vehicle_brand !== 'Unknown' && (
+                      <span className="text-slate-400">· {m.vehicle_brand}</span>
+                    )}
+                  </button>
+                ))}
+                {(aiInsights.plate_movements || []).length === 0 && (
+                  <span className="text-[11px] text-slate-500">Waiting for live vehicle detections in last 24h.</span>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                Detected Brands &amp; AI Insights
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {(aiInsights.brand_breakdown || []).slice(0, 6).map((b) => (
+                  <span
+                    key={b.brand}
+                    className="rounded-lg border border-slate-800 bg-slate-950/80 px-2 py-1 text-[11px] text-slate-200"
+                  >
+                    {b.brand}: <strong className="text-emerald-300">{b.registered_vehicles}</strong> reg /{' '}
+                    <strong className="text-sky-300">{b.scans_in_window}</strong> scans
+                  </span>
+                ))}
+                {(aiInsights.health_issues || []).map((iss, idx) => (
+                  <span
+                    key={idx}
+                    className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] text-amber-200"
+                  >
+                    AI Alert: {iss}
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* Recent Detections Table (Main + Marked + Pure Plate Thumbnails + Owner & Flat Columns) */}
       <div className="rounded-2xl border border-slate-800 bg-slate-900/90 overflow-hidden">

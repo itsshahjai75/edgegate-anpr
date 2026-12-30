@@ -165,6 +165,122 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
+  Future<void> _openForgotPasswordDialog() async {
+    final userCtrl = TextEditingController(text: _userCtrl.text.trim());
+    final otpCtrl = TextEditingController();
+    final newPassCtrl = TextEditingController();
+    bool otpRequested = false;
+    bool busy = false;
+    String info = '';
+    String err = '';
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('Forgot Password (OTP Reset)'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  controller: userCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Username / Registered Mobile',
+                  ),
+                ),
+                if (otpRequested) ...[
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: otpCtrl,
+                    keyboardType: TextInputType.number,
+                    maxLength: 6,
+                    decoration: const InputDecoration(labelText: '6-Digit Authorization OTP'),
+                  ),
+                  const SizedBox(height: 6),
+                  TextField(
+                    controller: newPassCtrl,
+                    obscureText: true,
+                    decoration: const InputDecoration(labelText: 'New Password (min 6 chars)'),
+                  ),
+                ],
+                if (info.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Text(info, style: const TextStyle(fontSize: 12, color: Color(0xFF10B981))),
+                  ),
+                if (err.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Text(err, style: const TextStyle(fontSize: 12, color: Colors.redAccent)),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+            if (!otpRequested)
+              FilledButton(
+                onPressed: busy
+                    ? null
+                    : () async {
+                        setDlg(() {
+                          busy = true;
+                          err = '';
+                        });
+                        try {
+                          await widget.api.setServerUrl(_urlCtrl.text, isRemotePreset: _isRemote);
+                          final msg = await widget.api.forgotPassword(userCtrl.text);
+                          setDlg(() {
+                            otpRequested = true;
+                            info = msg;
+                          });
+                        } catch (e) {
+                          setDlg(() => err = e.toString());
+                        } finally {
+                          setDlg(() => busy = false);
+                        }
+                      },
+                child: Text(busy ? 'Sending...' : 'Request OTP'),
+              )
+            else
+              FilledButton(
+                onPressed: busy
+                    ? null
+                    : () async {
+                        setDlg(() {
+                          busy = true;
+                          err = '';
+                        });
+                        try {
+                          final msg = await widget.api.resetPasswordWithOtp(
+                            userCtrl.text,
+                            otpCtrl.text,
+                            newPassCtrl.text,
+                          );
+                          if (!mounted) return;
+                          _userCtrl.text = userCtrl.text.trim();
+                          _passCtrl.clear();
+                          setState(() => _statusMsg = msg);
+                          if (ctx.mounted) Navigator.pop(ctx);
+                        } catch (e) {
+                          setDlg(() => err = e.toString());
+                        } finally {
+                          setDlg(() => busy = false);
+                        }
+                      },
+                child: Text(busy ? 'Resetting...' : 'Reset Password'),
+              ),
+          ],
+        ),
+      ),
+    );
+    userCtrl.dispose();
+    otpCtrl.dispose();
+    newPassCtrl.dispose();
+  }
+
   Future<void> _unlockWithPin() async {
     final pinCtrl = TextEditingController();
     final ok = await showDialog<bool>(
@@ -377,6 +493,13 @@ class _LoginScreenState extends State<LoginScreen> {
                       icon: const Icon(Icons.login),
                       label: Text(_loading ? 'Signing in...' : 'Sign In'),
                     ),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(
+                        onPressed: _loading ? null : _openForgotPasswordDialog,
+                        child: const Text('Forgot Password? (Reset via OTP)', style: TextStyle(fontSize: 12)),
+                      ),
+                    ),
                     if (showBioBtn || showPinBtn) ...[
                       const SizedBox(height: 10),
                       Row(
@@ -403,7 +526,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     ],
                     const SizedBox(height: 12),
                     const Text(
-                      'EdgeGate Mobile v2.1.8 · Auto-locks on Idle/Exit',
+                      'EdgeGate Mobile v2.1.9 · Auto-locks on Idle/Exit',
                       textAlign: TextAlign.center,
                       style: TextStyle(fontSize: 11, color: Colors.white54),
                     ),

@@ -18,6 +18,7 @@ import {
 import api, { buildMediaUrl, formatDateTime } from '../api/client';
 import SmoothCameraFeed from '../components/SmoothCameraFeed';
 import StatusBadge from '../components/StatusBadge';
+import { appToast } from '../components/ToastProvider';
 
 const CAM_CREDS_STORAGE_KEY = 'edgegate_saved_camera_creds_v1';
 
@@ -497,12 +498,64 @@ export default function CamerasPage({ serviceStatus }) {
     }
   };
 
-  const handleTestCardBarrier = async (cam, action = 'open') => {
+  const handleTestCardBarrier = async (cam, action = 'cycle') => {
+    const label = action === 'cycle' ? 'Open -> Close Cycle' : action.toUpperCase();
     setCardBarrierResults((prev) => ({
       ...prev,
-      [cam.id]: { testing: true },
+      [cam.id]: { testing: true, label },
     }));
     try {
+      if (action === 'cycle') {
+        const resOpen = await api.post(
+          '/api/barrier/test',
+          {
+            action: 'open',
+            barrier_driver: cam.barrier_driver,
+            barrier_config: cam.barrier_config || {},
+            camera_id: cam.id,
+          },
+          { silentToast: true }
+        );
+        if (!resOpen.data?.accepted) {
+          setCardBarrierResults((prev) => ({ ...prev, [cam.id]: resOpen.data }));
+          appToast.error(
+            `${cam.name}: Barrier Open failed`,
+            resOpen.data?.error || 'Relay rejected OPEN command',
+            8500
+          );
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 1100));
+        const resClose = await api.post(
+          '/api/barrier/test',
+          {
+            action: 'close',
+            barrier_driver: cam.barrier_driver,
+            barrier_config: cam.barrier_config || {},
+            camera_id: cam.id,
+          },
+          { silentToast: true }
+        );
+        const combinedResults = [
+          ...(resOpen.data?.driver_results || []).map((r) => ({ ...r, detail: `OPEN: ${r.detail}` })),
+          ...(resClose.data?.driver_results || []).map((r) => ({ ...r, detail: `CLOSE: ${r.detail}` })),
+        ];
+        const okBoth = Boolean(resOpen.data?.accepted && resClose.data?.accepted);
+        const finalPayload = {
+          accepted: okBoth,
+          status: okBoth ? 'CYCLE_OK' : 'ERROR',
+          error: resClose.data?.error || '',
+          driver_results: combinedResults,
+        };
+        setCardBarrierResults((prev) => ({ ...prev, [cam.id]: finalPayload }));
+        if (okBoth) {
+          appToast.success(`${cam.name}: Barrier Open & Close verified`, `${cam.barrier_driver} cycle succeeded.`);
+        } else {
+          appToast.error(`${cam.name}: Barrier Close failed`, resClose.data?.error || 'Check close API/relay', 8500);
+        }
+        return;
+      }
+
       const res = await api.post('/api/barrier/test', {
         action,
         barrier_driver: cam.barrier_driver,
@@ -511,15 +564,17 @@ export default function CamerasPage({ serviceStatus }) {
       });
       setCardBarrierResults((prev) => ({ ...prev, [cam.id]: res.data }));
     } catch (err) {
+      const msg = err.response?.data?.detail || err.message || 'Barrier test failed';
       setCardBarrierResults((prev) => ({
         ...prev,
         [cam.id]: {
           accepted: false,
           status: 'ERROR',
-          error: err.response?.data?.detail || err.message || 'Barrier test failed',
+          error: msg,
           driver_results: [],
         },
       }));
+      appToast.error(`${cam.name}: Barrier test failed`, msg, 8500);
     }
   };
 
@@ -581,13 +636,29 @@ export default function CamerasPage({ serviceStatus }) {
 
   const handleCheckAll = async () => {
     setCheckingAll(true);
+    const tid = appToast.progress(null, 'Checking all camera streams...', 'Testing RTSP / HTTP / webcam connectivity', 25);
     try {
-      const res = await api.post('/api/cameras/check-all');
+      const res = await api.post('/api/cameras/check-all', {}, { silentToast: true });
+      const list = res.data?.cameras || [];
       const map = {};
-      (res.data?.cameras || []).forEach((s) => {
+      list.forEach((s) => {
         map[s.camera_id] = s;
       });
       setCamStatuses(map);
+      const online = list.filter((s) => s.status === 'ONLINE').length;
+      appToast.update(tid, {
+        type: online === list.length ? 'success' : 'warning',
+        title: 'Camera health check done',
+        message: `${online}/${list.length} cameras ONLINE`,
+        progress: 100,
+      });
+    } catch (err) {
+      appToast.update(tid, {
+        type: 'error',
+        title: 'Camera check failed',
+        message: err?.response?.data?.detail || err?.message || 'Unable to probe cameras',
+        duration: 8500,
+      });
     } finally {
       setCheckingAll(false);
     }
@@ -843,15 +914,25 @@ export default function CamerasPage({ serviceStatus }) {
                   <Wifi className="h-3.5 w-3.5 text-sky-400" />
                   Test Stream
                 </button>
-                {cam.barrier_driver !== 'NONE' && (
+                {cam.barrier_driver !== 'NONE' ? (
                   <button
                     type="button"
-                    onClick={() => handleTestCardBarrier(cam, 'open')}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3 py-1.5 text-xs text-emerald-200"
-                    title="Send 1-click test OPEN command and check status code / response"
+                    onClick={() => handleTestCardBarrier(cam, 'cycle')}
+                    disabled={cardBarrierResults[cam.id]?.testing}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3 py-1.5 text-xs text-emerald-200 disabled:opacity-60"
+                    title="Test per-camera Boom Barrier (sends OPEN -> CLOSE cycle and verifies HTTP/USB response)"
                   >
                     <DoorOpen className="h-3.5 w-3.5" />
-                    Test Barrier
+                    {cardBarrierResults[cam.id]?.testing ? 'Testing...' : 'Test Barrier (Open/Close)'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => openEdit(cam)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/70 hover:bg-slate-800 px-2.5 py-1.5 text-[11px] text-slate-300"
+                    title="Barrier API disabled for this camera — ANPR tracking still logs to Dashboard. Click to enable barrier."
+                  >
+                    ANPR Only (No Barrier)
                   </button>
                 )}
                 <button

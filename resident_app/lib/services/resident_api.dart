@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import '../resident_toast.dart';
 
 const _weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
@@ -157,18 +158,54 @@ class ResidentApiService {
   }
 
   Future<Map<String, dynamic>> login(String username, String password) async {
-    final resp = await http.post(
-      Uri.parse('$_serverUrl/api/auth/login'),
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({'username': username.trim(), 'password': password}),
-    );
-    if (resp.statusCode != 200) {
-      final body = jsonDecode(resp.body);
-      throw Exception(body['detail'] ?? 'Login failed (${resp.statusCode})');
-    }
-    final data = jsonDecode(resp.body) as Map<String, dynamic>;
-    await setToken(data['access_token'] as String);
-    return data;
+    return ResidentToast.track('Signing in...', 'Signed in successfully', () async {
+      final resp = await http.post(
+        Uri.parse('$_serverUrl/api/auth/login'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'username': username.trim(), 'password': password}),
+      );
+      if (resp.statusCode != 200) {
+        final body = jsonDecode(resp.body);
+        throw Exception(body['detail'] ?? 'Login failed (${resp.statusCode})');
+      }
+      final data = jsonDecode(resp.body) as Map<String, dynamic>;
+      await setToken(data['access_token'] as String);
+      return data;
+    });
+  }
+
+  Future<String> forgotPassword(String identifier) async {
+    return ResidentToast.track('Requesting authorization OTP...', 'OTP issued (valid 10 min)', () async {
+      final resp = await http.post(
+        Uri.parse('$_serverUrl/api/auth/forgot-password'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'username': identifier.trim()}),
+      );
+      final body = jsonDecode(resp.body) as Map<String, dynamic>;
+      if (resp.statusCode != 200) {
+        throw Exception(body['detail'] ?? 'Failed to request OTP');
+      }
+      return (body['message'] ?? 'OTP issued').toString();
+    });
+  }
+
+  Future<String> resetPasswordWithOtp(String identifier, String otp, String newPassword) async {
+    return ResidentToast.track('Verifying OTP & resetting password...', 'Password updated cleanly', () async {
+      final resp = await http.post(
+        Uri.parse('$_serverUrl/api/auth/reset-password'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'username': identifier.trim(),
+          'otp': otp.trim(),
+          'new_password': newPassword,
+        }),
+      );
+      final body = jsonDecode(resp.body) as Map<String, dynamic>;
+      if (resp.statusCode != 200) {
+        throw Exception(body['detail'] ?? 'Failed to reset password');
+      }
+      return (body['message'] ?? 'Password updated').toString();
+    });
   }
 
   Future<Map<String, dynamic>> getProfile() async {

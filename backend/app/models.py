@@ -302,3 +302,20 @@ class AuditLog(Base):
     )
     details = Column(Text, nullable=True)
     created_at = Column(DateTime, nullable=False, default=utcnow, index=True)
+
+
+class PasswordResetRequest(Base):
+    """Short-lived 6-digit OTP & Admin-authorized password reset tokens."""
+
+    __tablename__ = "password_reset_requests"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    username = Column(String(64), nullable=False, index=True)
+    role = Column(String(32), nullable=False, default="admin")
+    otp_hash = Column(String(128), nullable=False)
+    admin_visible_otp = Column(String(16), nullable=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    expires_at = Column(DateTime, nullable=False)
+    used_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=utcnow)

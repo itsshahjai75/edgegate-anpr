@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
+  Bot,
   Building2,
   Camera,
   Car,
@@ -28,6 +29,7 @@ import api, {
 } from './api/client';
 import { useEventStream } from './hooks/useEventStream';
 import AnalysisPage from './pages/AnalysisPage';
+import AgentPage from './pages/AgentPage';
 import CamerasPage from './pages/CamerasPage';
 import CompaniesPage from './pages/CompaniesPage';
 import DashboardPage from './pages/DashboardPage';
@@ -37,10 +39,12 @@ import SettingsPage from './pages/SettingsPage';
 import SetupWizard from './pages/SetupWizard';
 import TestLabPage from './pages/TestLabPage';
 import VehiclesPage from './pages/VehiclesPage';
+import { ToastViewport } from './components/ToastProvider';
 import { WEB_VERSION } from './version';
 
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { id: 'agent', label: 'AI Agent & MCP', icon: Bot },
   { id: 'analysis', label: 'Analysis & Reports', icon: BarChart3 },
   { id: 'vehicles', label: 'Residents & Vehicles', icon: Car },
   { id: 'companies', label: 'Company Logos', icon: Building2 },
@@ -323,35 +327,44 @@ export default function App() {
 
   if (bootState === 'loading') {
     return (
-      <div className="min-h-screen bg-slate-950 flex items-center justify-center text-sm text-slate-400">
-        Connecting to EdgeGate ANPR Server...
-      </div>
+      <>
+        <ToastViewport />
+        <div className="min-h-screen bg-slate-950 flex items-center justify-center text-sm text-slate-400">
+          Connecting to EdgeGate ANPR Server...
+        </div>
+      </>
     );
   }
 
   if (bootState === 'setup') {
     return (
-      <SetupWizard
-        onCompleted={() => {
-          setUser(getStoredUser());
-          setBootState('ready');
-        }}
-      />
+      <>
+        <ToastViewport />
+        <SetupWizard
+          onCompleted={() => {
+            setUser(getStoredUser());
+            setBootState('ready');
+          }}
+        />
+      </>
     );
   }
 
   if (bootState === 'login') {
     return (
-      <LoginPage
-        logoutNotice={logoutNotice}
-        onLoginSuccess={(loggedUser) => {
-          setLogoutNotice('');
-          lastActivityRef.current = Date.now();
-          setUser(loggedUser);
-          setBootState('ready');
-        }}
-        onServerUrlChanged={checkBoot}
-      />
+      <>
+        <ToastViewport />
+        <LoginPage
+          logoutNotice={logoutNotice}
+          onLoginSuccess={(loggedUser) => {
+            setLogoutNotice('');
+            lastActivityRef.current = Date.now();
+            setUser(loggedUser);
+            setBootState('ready');
+          }}
+          onServerUrlChanged={checkBoot}
+        />
+      </>
     );
   }
 
@@ -359,6 +372,7 @@ export default function App() {
 
   return (
     <div className="h-screen overflow-hidden bg-slate-950 text-slate-100 flex flex-col">
+      <ToastViewport />
       {/* Sticky Top Header with Hamburger Sliding Menu Toggle */}
       <header className="h-14 shrink-0 border-b border-slate-800 bg-slate-900/95 px-4 flex items-center justify-between gap-3 z-30">
         <div className="flex items-center gap-3 min-w-0">
@@ -632,8 +646,10 @@ export default function App() {
             barrierStates={barrierStates}
             cameraStatuses={cameraStatuses}
             serviceStatus={serviceStatus}
+            onNavigateTab={setActiveTab}
           />
         )}
+        {activeTab === 'agent' && <AgentPage />}
         {activeTab === 'analysis' && <AnalysisPage />}
         {activeTab === 'vehicles' && <VehiclesPage />}
         {activeTab === 'companies' && <CompaniesPage />}
