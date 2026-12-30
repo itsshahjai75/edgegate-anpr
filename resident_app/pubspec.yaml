@@ -1,7 +1,7 @@
 name: edgegate_resident
 description: EdgeGate Resident Vehicle Check-In & Check-Out Alert App
 publish_to: 'none'
-version: 2.1.9+11
+version: 2.1.10+12
 
 environment:
   sdk: '>=3.2.0 <4.0.0'
