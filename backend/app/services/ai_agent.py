@@ -16,7 +16,7 @@ from app.services.camera_manager import camera_manager
 from app.services.service_control import get_service_status
 from app.services.trace_logger import trace_logger
 from app.services.tunnel_manager import tunnel_manager
-from app.services.ws_hub import to_iso_utc
+from app.services.ws_hub import to_iso_utc, to_ist
 
 
 KNOWN_BRANDS = [
@@ -331,7 +331,9 @@ def build_dashboard_ai_summary(db: Session, *, hours: int = 24) -> dict[str, Any
     hour_buckets: Counter[int] = Counter()
     for s in scans:
         if s.timestamp:
-            hour_buckets[s.timestamp.hour] += 1
+            ist_dt = to_ist(s.timestamp)
+            if ist_dt is not None:
+                hour_buckets[ist_dt.hour] += 1
     peak_hour = hour_buckets.most_common(1)[0] if hour_buckets else None
 
     insights: list[dict[str, str]] = []
@@ -382,7 +384,7 @@ def build_dashboard_ai_summary(db: Session, *, hours: int = 24) -> dict[str, Any
             {
                 "severity": "info",
                 "title": "Peak Gate Hour",
-                "message": f"Busiest window around {hr:02d}:00 UTC ({cnt} scans).",
+                "message": f"Busiest window around {hr:02d}:00 IST ({cnt} scans).",
             }
         )
 

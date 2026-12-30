@@ -38,6 +38,82 @@ YOLO_PLATE_ONNX_PATH = BASE_DIR / "models" / "plate_yolov8n.onnx"
 
 # Common Indian / international plate regex hint for picking best token among noisy lines
 PLATE_PATTERN = re.compile(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{2,4}|[A-Z0-9]{5,12}")
+STD_IN_PLATE_RE = re.compile(r"^([A-Z0-9]{2})([A-Z0-9]{2})([A-Z0-9]{1,3})([A-Z0-9]{4})$")
+
+# Visual confusion sets common on 3D embossed/raised acrylic & angled CCTV plates
+_DIGIT_TO_LETTER = {"0": "O", "1": "I", "2": "Z", "5": "S", "6": "G", "8": "B"}
+_LETTER_TO_DIGIT = {"O": "0", "Q": "0", "D": "0", "I": "1", "L": "1", "Z": "2", "S": "5", "G": "6", "B": "8"}
+_CONFUSABLE_GROUPS = [
+    frozenset("WVHM"),   # 3D raised W frequently misread as H, V, or M due to stroke shadows
+    frozenset("VY"),
+    frozenset("HN"),
+    frozenset("OQ0D"),
+    frozenset("I1L"),
+    frozenset("B8"),
+    frozenset("S5"),
+    frozenset("Z2"),
+    frozenset("G6"),
+]
+
+
+def _chars_visually_confusable(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    return any(a in g and b in g for g in _CONFUSABLE_GROUPS)
+
+
+def _correct_indian_plate_slots(text: str) -> str:
+    """Apply conservative Indian plate positional rules (LL DD LL DDDD) to clean OCR swaps."""
+    if not text or len(text) < 8 or len(text) > 11:
+        return text
+    # Skip BH-series plates (e.g., 22BH1234AA)
+    if len(text) >= 9 and text[0:2].isdigit() and text[2:4] == "BH":
+        return text
+    m = STD_IN_PLATE_RE.match(text)
+    if not m:
+        return text
+    state, rto, series, number = m.groups()
+    state_c = "".join(_DIGIT_TO_LETTER.get(ch, ch) for ch in state)
+    rto_c = "".join(_LETTER_TO_DIGIT.get(ch, ch) for ch in rto)
+    series_c = "".join(_DIGIT_TO_LETTER.get(ch, ch) for ch in series)
+    number_c = "".join(_LETTER_TO_DIGIT.get(ch, ch) for ch in number)
+    if state_c.isalpha() and rto_c.isdigit() and series_c.isalpha() and number_c.isdigit():
+        return f"{state_c}{rto_c}{series_c}{number_c}"
+    return text
+
+
+def _match_authorized_with_confusion(
+    candidate: str,
+    authorized_plates: Optional[set[str]],
+    confidence: float,
+) -> Optional[str]:
+    """Return a UNIQUE registered plate if candidate differs by at most 1 3D-confusable char (W/H/V/M, 0/O, etc.)."""
+    if not authorized_plates or not candidate or confidence < 0.60:
+        return None
+    if candidate in authorized_plates:
+        return candidate
+    matches: list[str] = []
+    cand_len = len(candidate)
+    for auth_p in authorized_plates:
+        if len(auth_p) != cand_len:
+            continue
+        diffs = 0
+        ok = True
+        for ca, cb in zip(candidate, auth_p):
+            if ca == cb:
+                continue
+            if not _chars_visually_confusable(ca, cb):
+                ok = False
+                break
+            diffs += 1
+            if diffs > 1:
+                ok = False
+                break
+        if ok and diffs == 1:
+            matches.append(auth_p)
+            if len(matches) > 1:
+                return None  # Ambiguous: never guess between two registered plates
+    return matches[0] if len(matches) == 1 else None
 
 
 @dataclass
@@ -249,6 +325,26 @@ class PlateRecognizer:
         return out
 
     @staticmethod
+    def _flatten_3d_shadow_and_glare(crop_bgr: np.ndarray) -> np.ndarray:
+        """Flatten 3D embossed letter shadows & specular glare using fast morphological illumination division."""
+        if crop_bgr is None or crop_bgr.size == 0:
+            return crop_bgr
+        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+        # Estimate smooth uneven plate background (removes raised-letter cast shadows & glare gradients)
+        h, w = gray.shape[:2]
+        ksize = max(15, min(51, int(min(h, w) * 0.45) | 1))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+        bg = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel)
+        bg = cv2.GaussianBlur(bg, (0, 0), max(3.0, ksize * 0.25))
+        norm = cv2.divide(gray, np.maximum(bg, 1), scale=255)
+        clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 4))
+        eq = clahe.apply(norm)
+        # Slight unsharp edge recovery keeps thin inner strokes of 'W' vs 'H'/'V' separated
+        soft = cv2.GaussianBlur(eq, (0, 0), 0.9)
+        sharp = cv2.addWeighted(eq, 1.35, soft, -0.35, 0)
+        return cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR)
+
+    @staticmethod
     def _prepare_ocr_crop_with_meta(crop_bgr: np.ndarray) -> tuple[np.ndarray, float, int]:
         """Normalize crop resolution and return (prepared_bgr, total_scale, pad_px)."""
         h, w = crop_bgr.shape[:2]
@@ -392,10 +488,16 @@ class PlateRecognizer:
 
         for idx, (box, crop) in enumerate(candidate_regions):
             ocr_lines = self._run_paddle_ocr(crop)
-            # Run night/blur enhanced pass on top 2 regions if raw pass missed or scored below 0.72
+            # Run enhanced pass on top 2 regions if raw pass missed, scored low, or has 3D-ambiguous chars
             max_raw_score = max((float(s) for _, s, _ in ocr_lines), default=0.0)
-            if idx < 2 and (not ocr_lines or max_raw_score < 0.72):
-                enhanced_crop = self._enhance_for_night_and_blur(crop, force_night=not ocr_lines)
+            raw_joined = " ".join(t for t, _, _ in ocr_lines).upper()
+            has_3d_ambiguous = any(ch in raw_joined for ch in ("H", "V", "W", "M"))
+            if idx < 2 and (not ocr_lines or max_raw_score < 0.78 or (has_3d_ambiguous and max_raw_score < 0.92)):
+                enhanced_crop = (
+                    self._flatten_3d_shadow_and_glare(crop)
+                    if (ocr_lines and has_3d_ambiguous)
+                    else self._enhance_for_night_and_blur(crop, force_night=not ocr_lines)
+                )
                 enhanced_lines = self._run_paddle_ocr(enhanced_crop)
                 if enhanced_lines:
                     max_enh_score = max((float(s) for _, s, _ in enhanced_lines), default=0.0)
@@ -427,16 +529,22 @@ class PlateRecognizer:
                     continue
 
                 # Also extract plate-shaped substrings (e.g. skip "IND" prefix if glued)
-                extracted = norm
-                if authorized_plates and norm not in authorized_plates:
+                extracted = _correct_indian_plate_slots(norm)
+                if authorized_plates and extracted not in authorized_plates:
                     for auth_p in authorized_plates:
                         if auth_p in norm:
                             extracted = auth_p
                             break
                     else:
-                        m = PLATE_PATTERN.search(norm)
+                        m = PLATE_PATTERN.search(extracted)
                         if m:
-                            extracted = m.group(0)
+                            extracted = _correct_indian_plate_slots(m.group(0))
+                        # Unique 1-char 3D visual-confusion check against registered plates (W/H/V/M, 0/O, etc.)
+                        fuzzy_auth = _match_authorized_with_confusion(
+                            extracted, authorized_plates, float(conf)
+                        )
+                        if fuzzy_auth:
+                            extracted = fuzzy_auth
 
                 resolved_box = (
                     [

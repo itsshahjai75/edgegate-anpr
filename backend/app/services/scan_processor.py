@@ -26,7 +26,7 @@ from app.services.plate_recognizer import plate_recognizer
 from app.services.service_control import is_service_enabled
 from app.services.trace_logger import trace_logger
 from app.services.vehicle_classifier import classify_vehicle_type
-from app.services.ws_hub import iso_utc_now, to_iso_utc, ws_hub
+from app.services.ws_hub import iso_utc_now, ist_now, to_iso_utc, ws_hub
 
 
 def classify_verification_tier(confidence: float) -> tuple[str, bool]:
@@ -137,7 +137,7 @@ class ScanProcessor:
     @staticmethod
     def _save_snapshot(frame_bgr: np.ndarray, camera_id: int, tag: str) -> str:
         SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        stamp = ist_now().strftime("%Y%m%d_%H%M%S")
         filename = f"cam{camera_id}_{stamp}_{tag}_{uuid.uuid4().hex[:6]}.jpg"
         dest = SNAPSHOTS_DIR / filename
         cv2.imwrite(str(dest), frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])

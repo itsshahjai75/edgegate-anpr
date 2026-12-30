@@ -20,13 +20,14 @@ from app.routers.scans import compute_log_tag, serialize_scan_row
 from app.security import get_current_user, get_current_user_media
 from app.services.brand_recognizer import normalize_vehicle_brand_label
 from app.services.retention_manager import retention_manager
+from app.services.ws_hub import IST, ist_now, to_ist
 
 
 router = APIRouter(prefix="/api/analysis", tags=["Analysis & Reports"])
 
 
 def _parse_date(val: Optional[str], end_of_day: bool = False) -> Optional[datetime]:
-    """Parse UI local date/datetime string into naive UTC datetime for SQLite ScanLog comparison."""
+    """Parse UI IST date/datetime string into naive UTC datetime for SQLite ScanLog comparison."""
     if not val:
         return None
     raw = val.strip()
@@ -36,7 +37,7 @@ def _parse_date(val: Optional[str], end_of_day: bool = False) -> Optional[dateti
             return dt.astimezone(timezone.utc).replace(tzinfo=None)
         if len(raw) <= 10 and end_of_day:
             dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
-        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt.replace(tzinfo=IST).astimezone(timezone.utc).replace(tzinfo=None)
     except ValueError:
         return None
 
@@ -162,13 +163,13 @@ def _apply_analysis_filters(
     order_clauses = sort_map.get(sort, sort_map["recent"])
     rows = query.order_by(*order_clauses).limit(2000).all()
 
-    # Optional time-of-day filter (HH:MM in local server/gate time)
+    # Optional time-of-day filter (HH:MM in IST / India Standard Time)
     if time_from or time_to:
         tf = (time_from or "00:00").strip()
         tt = (time_to or "23:59").strip()
         filtered: list[ScanLog] = []
         for r in rows:
-            local_dt = r.timestamp.replace(tzinfo=timezone.utc).astimezone()
+            local_dt = to_ist(r.timestamp)
             hhmm = local_dt.strftime("%H:%M")
             if tf <= hhmm <= tt:
                 filtered.append(r)
@@ -471,7 +472,7 @@ def export_analysis_excel(
     for r in rows:
         ser = serialize_scan_row(r)
         reason = ser.get("barrier_error") or ser.get("status_reason") or ""
-        local_ts = r.timestamp.replace(tzinfo=timezone.utc).astimezone().strftime("%d-%m-%Y %a %I:%M:%S %p")
+        local_ts = to_ist(r.timestamp).strftime("%d-%m-%Y %a %I:%M:%S %p IST")
         ws.append(
             [
                 r.id,
@@ -573,7 +574,7 @@ def export_analysis_pdf(
     pdf.cell(
         0,
         5,
-        f"Generated: {datetime.now().strftime('%d-%m-%Y %a %I:%M:%S %p')} | Filters: {filter_desc}".encode(
+        f"Generated: {ist_now().strftime('%d-%m-%Y %a %I:%M:%S %p IST')} | Filters: {filter_desc}".encode(
             "latin-1", errors="replace"
         ).decode("latin-1"),
         ln=True,
@@ -615,7 +616,7 @@ def export_analysis_pdf(
     pdf.set_text_color(20, 20, 20)
     pdf.set_font("Helvetica", "", 7.2)
     for r in rows[:400]:
-        local_ts = r.timestamp.replace(tzinfo=timezone.utc).astimezone().strftime("%d-%m-%Y %a %I:%M:%S %p")
+        local_ts = to_ist(r.timestamp).strftime("%d-%m-%Y %a %I:%M:%S %p IST")
         vals = [
             str(r.id),
             local_ts,

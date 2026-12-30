@@ -98,41 +98,55 @@ export function parseUtcDate(ts) {
   return new Date(s);
 }
 
+const IST_TIMEZONE = 'Asia/Kolkata';
+
+function _getIstParts(ts) {
+  const d = parseUtcDate(ts);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: IST_TIMEZONE,
+    weekday: 'short',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true,
+  }).formatToParts(d);
+  const map = {};
+  parts.forEach((p) => {
+    map[p.type] = p.value;
+  });
+  return map;
+}
+
 /**
- * Format date as "dd-mm-yyyy EEE" (e.g. "28-12-2026 Mon").
+ * Format date in India Standard Time (IST / Asia/Kolkata) as "dd-mm-yyyy EEE" (e.g. "28-12-2026 Mon").
  */
 export function formatDatePart(ts) {
-  const d = parseUtcDate(ts);
-  if (Number.isNaN(d.getTime())) return '—';
-  const dd = String(d.getDate()).padStart(2, '0');
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const yyyy = d.getFullYear();
-  const eee = WEEKDAYS_SHORT[d.getDay()] || '';
-  return `${dd}-${mm}-${yyyy} ${eee}`;
+  const p = _getIstParts(ts);
+  if (!p) return '—';
+  return `${p.day}-${p.month}-${p.year} ${p.weekday || ''}`.trim();
 }
 
 /**
- * Format time as "hh:mm:ss AM/PM" (e.g. "12:11:07 PM").
+ * Format time in India Standard Time (IST / Asia/Kolkata) as "hh:mm:ss AM/PM" (e.g. "12:11:07 PM").
  */
 export function formatTimePart(ts) {
-  const d = parseUtcDate(ts);
-  if (Number.isNaN(d.getTime())) return '—';
-  const h24 = d.getHours();
-  const ampm = h24 >= 12 ? 'PM' : 'AM';
-  const h12 = h24 % 12 || 12;
-  const hh = String(h12).padStart(2, '0');
-  const mi = String(d.getMinutes()).padStart(2, '0');
-  const ss = String(d.getSeconds()).padStart(2, '0');
-  return `${hh}:${mi}:${ss} ${ampm}`;
+  const p = _getIstParts(ts);
+  if (!p) return '—';
+  const ampm = String(p.dayPeriod || '').toUpperCase();
+  return `${p.hour}:${p.minute}:${p.second} ${ampm}`.trim();
 }
 
 /**
- * Format full timestamp as "dd-mm-yyyy EEE hh:mm:ss AM/PM".
+ * Format full timestamp in India Standard Time (IST / Asia/Kolkata) as "dd-mm-yyyy EEE hh:mm:ss AM/PM".
  */
 export function formatDateTime(ts) {
-  const d = parseUtcDate(ts);
-  if (Number.isNaN(d.getTime())) return '—';
-  return `${formatDatePart(d)} ${formatTimePart(d)}`;
+  const p = _getIstParts(ts);
+  if (!p) return '—';
+  return `${formatDatePart(ts)} ${formatTimePart(ts)}`;
 }
 
 /**

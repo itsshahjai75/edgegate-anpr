@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+_IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Optional
@@ -62,7 +64,7 @@ class TraceLoggerService:
         trace_id: Optional[str] = None,
     ) -> None:
         """Append one timestamped diagnostic trace line to edgegate_trace.log."""
-        now = datetime.now()
+        now = datetime.now(_IST)
         ts = now.strftime("%Y-%m-%d %H:%M:%S.") + f"{now.microsecond // 1000:03d}"
         lvl = (level or "INFO").upper()
         comp = (component or "SYSTEM").upper()

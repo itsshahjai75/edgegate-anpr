@@ -5,13 +5,30 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from fastapi import WebSocket
 
 
 logger = logging.getLogger(__name__)
+
+# Explicit India Standard Time (UTC+05:30) — works reliably on Windows/Linux without tzdata
+IST = timezone(timedelta(hours=5, minutes=30), name="IST")
+
+
+def ist_now() -> datetime:
+    """Return current timezone-aware datetime in India Standard Time (UTC+05:30)."""
+    return datetime.now(IST)
+
+
+def to_ist(dt: Optional[datetime]) -> Optional[datetime]:
+    """Convert a naive UTC (SQLite) or aware datetime to explicit IST (UTC+05:30)."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).astimezone(IST)
+    return dt.astimezone(IST)
 
 
 def iso_utc_now() -> str:
