@@ -22,7 +22,7 @@ taskkill /F /IM EdgeGateANPR.exe /T >nul 2>&1
 taskkill /F /IM cloudflared.exe /T >nul 2>&1
 timeout /t 2 /nobreak >nul
 
-echo [2/4] Installing v2.1.8 system files into "%INSTALL_DIR%" (preserving site data in %LOCALAPPDATA%\EdgeGateANPR)...
+echo [2/4] Installing EdgeGate system files into "%INSTALL_DIR%" (preserving site data in %LOCALAPPDATA%\EdgeGateANPR)...
 if /I not "%SRC_DIR:~0,-1%"=="%INSTALL_DIR%" (
     mkdir "%INSTALL_DIR%" >nul 2>&1
     if exist "%INSTALL_DIR%\_internal" rmdir /S /Q "%INSTALL_DIR%\_internal" >nul 2>&1

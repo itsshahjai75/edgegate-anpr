@@ -472,9 +472,11 @@ class ScanProcessor:
                     cooldown_seconds=min(1, max(1, camera.cooldown_seconds)),
                 )
                 barrier_state = barrier_controller.get_state(camera.id)
+                skip_reason = f"flat_or_blank_roi(std={round(float(np.std(plate_crop_region)), 1)})"
                 return {
                     "cooldown_blocked": False,
                     "skipped_non_vehicle": True,
+                    "skip_reason": skip_reason,
                     "camera_id": camera.id,
                     "camera_name": camera.name,
                     "camera_type": cam_type,
@@ -587,9 +589,15 @@ class ScanProcessor:
                     cooldown_seconds=1,
                 )
                 barrier_state = barrier_controller.get_state(camera.id)
+                skip_reason = (
+                    f"ocr_empty(roi={plate_crop_region.shape[1]}x{plate_crop_region.shape[0]})"
+                    if not plate_res.detected
+                    else f"rejected_unplausible(raw='{plate_res.raw_text}' norm='{plate_res.plate_text}' conf={round(float(plate_res.confidence or 0.0), 2)} roi={plate_crop_region.shape[1]}x{plate_crop_region.shape[0]})"
+                )
                 return {
                     "cooldown_blocked": False,
                     "skipped_non_vehicle": True,
+                    "skip_reason": skip_reason,
                     "camera_id": camera.id,
                     "camera_name": camera.name,
                     "camera_type": cam_type,

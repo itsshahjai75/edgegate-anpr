@@ -227,10 +227,16 @@ class CameraWorker:
         self._response_samples: deque[float] = deque(maxlen=30)
         self._accuracy_samples: deque[float] = deque(maxlen=30)
         self._scans_count: int = 0
+        self._motion_count: int = 0
+        self._ocr_attempt_count: int = 0
         self._skipped_count: int = 0
+        self._cooldown_count: int = 0
+        self._reconnect_count: int = 0
+        self._last_skip_reason: Optional[str] = None
         self._last_scan_at: Optional[str] = None
         self._last_scan_status: Optional[str] = None
         self._last_scan_error: Optional[str] = None
+        self._last_diag_log_mono: float = 0.0
         self._last_sensor_open: bool = False
         self._last_sensor_poll: float = 0.0
         self._has_company_logos: bool = False
@@ -349,7 +355,12 @@ class CameraWorker:
             "avg_response_ms": avg_ms,
             "avg_accuracy": avg_acc,
             "scans_count": self._scans_count,
+            "motion_count": self._motion_count,
+            "ocr_attempt_count": self._ocr_attempt_count,
             "skipped_count": self._skipped_count,
+            "cooldown_count": self._cooldown_count,
+            "reconnect_count": self._reconnect_count,
+            "last_skip_reason": self._last_skip_reason,
             "last_scan_at": self._last_scan_at,
             "last_scan_status": self._last_scan_status,
             "last_scan_error": self._last_scan_error,
@@ -398,6 +409,7 @@ class CameraWorker:
         source_label: str = "ROI_MOTION_TRIGGER",
     ) -> None:
         try:
+            self._ocr_attempt_count += 1
             plate_roi = json.loads(cam_snapshot.plate_roi_json)
             peak_frame = (
                 trigger_frame
@@ -411,12 +423,47 @@ class CameraWorker:
                 bypass_cooldown=False,
                 source_label=source_label,
             )
-            if result and result.get("skipped_non_vehicle"):
+            # 2-frame fallback: if peak_frame missed/blurred, retry trigger_frame once (big boost at 20-25 km/h)
+            if (
+                result
+                and result.get("skipped_non_vehicle")
+                and source_label != "HEARTBEAT_SCAN"
+                and peak_frame is not trigger_frame
+            ):
+                retry_res = scan_processor.process_frame(
+                    trigger_frame,
+                    cam_snapshot,
+                    apply_rois=True,
+                    bypass_cooldown=False,
+                    source_label=source_label,
+                )
+                if retry_res and not retry_res.get("skipped_non_vehicle"):
+                    result = retry_res
+
+            if result and result.get("cooldown_blocked"):
+                self._cooldown_count += 1
+                self._last_scan_status = "COOLDOWN"
+            elif result and result.get("skipped_non_vehicle"):
                 self._skipped_count += 1
                 self._last_scan_status = "IGNORED_NON_VEHICLE"
                 self._last_scan_error = None
-                # Vehicle tracked in ROI but frame was blurred/entering -> allow quick retry (~2.2s instead of 12s)
-                self._last_heartbeat_scan_mono = max(0.0, time.monotonic() - 9.8)
+                self._last_skip_reason = str(
+                    result.get("skip_reason") or "no_plausible_plate_or_low_conf"
+                )
+                # Rate-limited diagnostic log (at most once per 30s per camera) so 48h audits always have proof
+                now_m = time.monotonic()
+                if now_m - self._last_diag_log_mono >= 30.0:
+                    self._last_diag_log_mono = now_m
+                    trace_logger.log(
+                        "CAM_SKIP",
+                        f"Cam#{self.camera_id} skipped ({source_label}): {self._last_skip_reason} "
+                        f"[totals: motion={self._motion_count} ocr={self._ocr_attempt_count} "
+                        f"logged={self._scans_count} skipped={self._skipped_count} "
+                        f"cooldown={self._cooldown_count} reconnects={self._reconnect_count}]",
+                        level="INFO",
+                    )
+                # Vehicle tracked in ROI but frame was blurred/entering -> allow quick retry (~2.0s instead of 12s)
+                self._last_heartbeat_scan_mono = max(0.0, time.monotonic() - 10.0)
             if (
                 result
                 and not result.get("cooldown_blocked")
@@ -434,6 +481,7 @@ class CameraWorker:
                 self._last_scan_at = iso_utc_now()
                 self._last_scan_status = str(result.get("scan_status") or "LOGGED")
                 self._last_scan_error = None
+                self._last_skip_reason = None
                 ws_hub.broadcast_threadsafe("camera_status", self.get_status())
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
@@ -562,6 +610,8 @@ class CameraWorker:
                 plate_roi = json.loads(cam.plate_roi_json)
                 windshield_roi = json.loads(cam.windshield_roi_json)
                 low_res_upgrade_tried = False
+                consecutive_grab_fails = 0
+                consecutive_read_fails = 0
 
                 try:
                     while not self._stop_event.is_set():
@@ -571,16 +621,22 @@ class CameraWorker:
 
                         now = time.monotonic()
                         in_active_burst = now < self._active_burst_until
-                        min_frame_interval = 0.075 if in_active_burst else 0.18
+                        min_frame_interval = 0.07 if in_active_burst else 0.12
 
-                        # Drain buffer cheaply with grab() during idle frames without decoding heavy full-res H264 bitmaps
+                        # Drain buffer cheaply with grab() during idle frames without tearing down RTSP on 1 blip
                         if (now - last_store_mono) < min_frame_interval:
                             if not is_file:
                                 grabbed = cap.grab()
                                 if not grabbed:
-                                    self._consecutive_fail_count += 1
-                                    self._set_status("RECONNECTING", "Stream grab stalled; backing off safely")
-                                    break
+                                    consecutive_grab_fails += 1
+                                    if consecutive_grab_fails >= 5:
+                                        self._consecutive_fail_count += 1
+                                        self._reconnect_count += 1
+                                        self._set_status("RECONNECTING", "Stream grab stalled (5x retries); reconnecting safely")
+                                        break
+                                    self._stop_event.wait(0.08)
+                                    continue
+                                consecutive_grab_fails = 0
                                 self._stop_event.wait(0.015)
                             continue
 
@@ -590,11 +646,18 @@ class CameraWorker:
                                 cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                                 self._stop_event.wait(0.05)
                                 continue
+                            consecutive_read_fails += 1
+                            if consecutive_read_fails < 3:
+                                self._stop_event.wait(0.12)
+                                continue
                             self._consecutive_fail_count += 1
-                            if len(candidates) > 1 and self._consecutive_fail_count >= 2:
+                            self._reconnect_count += 1
+                            if len(candidates) > 1 and self._consecutive_fail_count >= 4:
                                 active_candidate_idx = (active_candidate_idx + 1) % len(candidates)
-                            self._set_status("RECONNECTING", "Stream read failed; backing off safely")
+                            self._set_status("RECONNECTING", "Stream read failed (3x retries); backing off safely")
                             break
+                        consecutive_read_fails = 0
+                        consecutive_grab_fails = 0
 
                         loop_ticks += 1
                         last_store_mono = now
@@ -701,6 +764,7 @@ class CameraWorker:
                                 include_windshield=windshield_active,
                             )
                             if motion and not self._scan_busy.is_set():
+                                self._motion_count += 1
                                 self._active_burst_until = now + 3.5
                                 self._last_heartbeat_scan_mono = now
                                 self._scan_busy.set()

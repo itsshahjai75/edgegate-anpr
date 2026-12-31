@@ -21,7 +21,7 @@ from app.services.ws_hub import iso_utc_now, ws_hub
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_AUTO_RESTART_HOURS = 1
+DEFAULT_AUTO_RESTART_HOURS = 12
 ALLOWED_RESTART_HOURS = (0, 1, 3, 6, 9, 12)
 RESTART_EXIT_CODE = 42
 
